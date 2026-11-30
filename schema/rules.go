@@ -14,6 +14,7 @@ const (
 	ruleMetaCommand      = "psql-meta-command"
 	ruleCopyStdin        = "copy-from-stdin"
 	ruleStringsSetting   = "standard-conforming-strings"
+	ruleSessionSetting   = "session-setting"
 	ruleHeaderChar       = "header-character"
 	ruleOrder            = "order"
 	ruleChanged          = "changed"
@@ -46,17 +47,18 @@ const (
 	ruleRemovedFromSet = "removed"
 	ruleEnumValueUsed  = "enum-value-used-in-transaction"
 	ruleOpaqueBody     = "opaque-body"
+	ruleTempTable      = "temp-table-in-txmode-none"
 )
 
 // allRules lists every rule id; a test checks that each one is exercised.
 var allRules = []string{
 	ruleSyntax, ruleFileName, ruleFileContent, ruleFileTooLarge, ruleTxmodeValue,
 	ruleNonTransactional, ruleTxControl, ruleMetaCommand, ruleCopyStdin, ruleStringsSetting,
-	ruleHeaderChar, ruleOrder, ruleChanged, ruleLimits,
+	ruleSessionSetting, ruleHeaderChar, ruleOrder, ruleChanged, ruleLimits,
 	ruleDropTable, ruleDropSchema, ruleDropColumn, ruleTruncate, ruleDeleteAll, ruleColumnType,
 	ruleIndexLocks, ruleDropIndexLocks, ruleReindexLocks, ruleConstraintValidates,
 	ruleConstraintIndex, ruleTypeRewrite, ruleSetNotNull, ruleTableRewrite, ruleRefreshLocks,
 	ruleExplicitLock,
 	ruleNotRerunnable, ruleDirectivePlace, ruleEmptyFile, ruleRemovedFromSet, ruleEnumValueUsed,
-	ruleOpaqueBody,
+	ruleOpaqueBody, ruleTempTable,
 }

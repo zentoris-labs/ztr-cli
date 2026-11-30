@@ -185,6 +185,15 @@ func analyzeFile(name string, content []byte) (FileReport, []Statement) {
 		if what := nonTransactional(s.tokens); what != "" && rep.Transactional {
 			refuse(at(ruleNonTransactional, what+" cannot run inside a transaction; add -- zentoris:txmode none as the file's first line, or move the statement to its own file with that line"))
 		}
+		if !rep.Transactional {
+			what := sessionSetting(s.tokens)
+			if what == "" && setsSessionConfig(s.tokens) {
+				what = "set_config(..., false)"
+			}
+			if what != "" {
+				refuse(at(ruleSessionSetting, what+" changes the session, but in a txmode none file every statement starts in a fresh session; schema-qualify names instead"))
+			}
+		}
 		if rule, msg := unsupportedStatement(s.tokens); rule != "" {
 			refuse(at(rule, msg))
 		}
@@ -212,6 +221,9 @@ func analyzeFile(name string, content []byte) (FileReport, []Statement) {
 		}
 		for _, f := range hazards(s.tokens, created) {
 			rep.Hazards = append(rep.Hazards, at(f.rule, f.msg))
+		}
+		if !rep.Transactional && createsTempTable(s.tokens) {
+			rep.Lint = append(rep.Lint, at(ruleTempTable, "every unit of a txmode none file starts in a fresh session; a temp table does not reach the next statement that runs alone or the next group of statements"))
 		}
 		if !rep.Transactional {
 			if why := notRerunnable(s.tokens); why != "" {

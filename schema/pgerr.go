@@ -1,0 +1,157 @@
+package schema
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// RunError is one error of a migration run. It never carries text the database server
+// wrote: any server message, DETAIL, HINT, CONTEXT or WHERE can hold values read from
+// rows (a failed cast echoes its input, a missing relation its name), in any SQLSTATE
+// class. A server error is reported by its SQLSTATE, its condition name, the file, the
+// statement and the position of the error within the statement.
+type RunError struct {
+	// SQLState is PostgreSQL's five-character error code; empty for an error that did
+	// not come from the server (a lost connection, a cancelled run, a refusal).
+	SQLState string `json:"sqlstate,omitempty"`
+	// Condition is the SQLSTATE's condition name, for example "undefined_table".
+	Condition string `json:"condition,omitempty"`
+	// File is the migration file being applied, when the error belongs to one.
+	File string `json:"file,omitempty"`
+	// Statement is the 1-based statement index within File; omitted when the error is
+	// not about one statement.
+	Statement int `json:"statement,omitempty"`
+	// Position is the 1-based character offset of the error within the statement, when
+	// the server gives one.
+	Position int `json:"position,omitempty"`
+	// Message explains an error the runner itself raised (a refusal, a lost lock, a lost
+	// connection). It is never the server's message.
+	Message string `json:"message,omitempty"`
+}
+
+// Error renders the error as one line.
+func (e RunError) Error() string {
+	var b strings.Builder
+	b.WriteString("schema:")
+	if e.File != "" {
+		fmt.Fprintf(&b, " %s", e.File)
+		if e.Statement > 0 {
+			fmt.Fprintf(&b, " statement %d", e.Statement)
+		}
+		b.WriteString(":")
+	}
+	if e.SQLState != "" {
+		fmt.Fprintf(&b, " SQLSTATE %s", e.SQLState)
+		if e.Condition != "" {
+			fmt.Fprintf(&b, " (%s)", e.Condition)
+		}
+		if e.Position > 0 {
+			fmt.Fprintf(&b, " at position %d", e.Position)
+		}
+		if e.Message != "" {
+			b.WriteString(":")
+		}
+	}
+	if e.Message != "" {
+		fmt.Fprintf(&b, " %s", e.Message)
+	}
+	return b.String()
+}
+
+// runnerError marks an error whose text the runner wrote itself and may report.
+type runnerError struct{ msg string }
+
+func (e *runnerError) Error() string { return e.msg }
+
+func runnerErrorf(format string, args ...any) error {
+	return &runnerError{fmt.Sprintf(format, args...)}
+}
+
+// runnerSQLError is a server error in SQL the runner itself sent (the ledger, the lock,
+// session settings), not in a migration statement: it is reported with its SQLSTATE but
+// without a position, which would point into the runner's SQL, not the file. It unwraps
+// to the server error, so a lock timeout is still retried.
+type runnerSQLError struct{ err *pgconn.PgError }
+
+func (e *runnerSQLError) Error() string { return "the runner's own SQL failed: SQLSTATE " + e.err.Code }
+func (e *runnerSQLError) Unwrap() error { return e.err }
+
+// runnerSQL marks a server error as the runner's own; other errors pass unchanged.
+func runnerSQL(err error) error {
+	var pgErr *pgconn.PgError
+	if err == nil || !errors.As(err, &pgErr) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var own *runnerSQLError
+	if errors.As(err, &own) {
+		return err
+	}
+	return &runnerSQLError{pgErr}
+}
+
+// sessionRefused is a unit that could not get a session: the server kept refusing new
+// connections for the run's attempts. Nothing of the unit ran.
+type sessionRefused struct {
+	code     string
+	attempts int
+}
+
+func (e *sessionRefused) Error() string {
+	return fmt.Sprintf("the server refused a new session %d times (SQLSTATE %s)", e.attempts, e.code)
+}
+
+// filterError turns any error met while applying file's statement (1-based; 0 for
+// none) into a RunError. A cancelled run is reported as such, even when the server
+// answered the cancel request with query_canceled. A server error keeps only its SQLSTATE
+// and position. The runner's own errors keep their text. Any other error comes from
+// the driver or the network and is reported without its text, which may embed a server
+// error's.
+func filterError(err error, file string, statement int) RunError {
+	re := RunError{File: file, Statement: statement}
+	var pgErr *pgconn.PgError
+	var own *runnerError
+	var ownSQL *runnerSQLError
+	var refused *sessionRefused
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		re.Message = "the run's deadline passed"
+	case errors.Is(err, context.Canceled):
+		re.Message = "the run was cancelled"
+	case errors.As(err, &refused):
+		re.SQLState, re.Condition = refused.code, conditionNames[refused.code]
+		re.Message = fmt.Sprintf("the server refused a new session %d times; the next unit did not start, and a later run resumes from there", refused.attempts)
+	case errors.As(err, &ownSQL):
+		re.SQLState, re.Condition = ownSQL.err.Code, conditionNames[ownSQL.err.Code]
+		re.Statement = 0
+		re.Message = "a statement of the runner itself failed, not one of the file"
+	case errors.As(err, &pgErr):
+		re.SQLState = pgErr.Code
+		re.Condition = conditionNames[pgErr.Code]
+		re.Position = int(pgErr.Position)
+	case errors.As(err, &own):
+		re.Message = own.msg
+	default:
+		re.Message = "the connection to the database failed"
+	}
+	return re
+}
+
+// noticeLine renders a server NOTICE or WARNING for the run's log: its severity (the
+// non-localized field) and SQLSTATE, never its text.
+func noticeLine(n *pgconn.Notice, file string, statement int) string {
+	var b strings.Builder
+	b.WriteString(strings.ToLower(cmp.Or(n.SeverityUnlocalized, "notice")))
+	if file != "" {
+		fmt.Fprintf(&b, " in %s", file)
+		if statement > 0 {
+			fmt.Fprintf(&b, " statement %d", statement)
+		}
+	}
+	fmt.Fprintf(&b, ": SQLSTATE %s", n.Code)
+	return b.String()
+}

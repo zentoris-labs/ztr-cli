@@ -213,6 +213,73 @@ func transactionControl(toks []token) string {
 	return ""
 }
 
+// sessionSetting names a statement that changes a setting for the rest of the session
+// (SET, SET SESSION, RESET, SET ROLE, SET SESSION AUTHORIZATION, SET SESSION
+// CHARACTERISTICS), and returns "" for any other statement. SET LOCAL, SET TRANSACTION
+// and SET CONSTRAINTS last only for the current transaction.
+func sessionSetting(toks []token) string {
+	w := words(toks)
+	switch w.up(0) {
+	case "RESET":
+		return "RESET"
+	case "SET":
+		switch w.up(1) {
+		case "LOCAL", "TRANSACTION", "CONSTRAINTS":
+			return ""
+		case "ROLE":
+			return "SET ROLE"
+		case "SESSION":
+			switch w.up(2) {
+			case "AUTHORIZATION":
+				return "SET SESSION AUTHORIZATION"
+			case "CHARACTERISTICS":
+				return "SET SESSION CHARACTERISTICS"
+			}
+		}
+		return "SET"
+	}
+	return ""
+}
+
+// setsSessionConfig reports whether a statement calls set_config (bare or qualified,
+// anywhere in it) with a third argument other than the literal true, which changes the
+// setting for the rest of the session instead of the transaction.
+func setsSessionConfig(toks []token) bool {
+	w := words(toks)
+	for i := range w {
+		named := (w[i].kind == tokWord && w.up(i) == "SET_CONFIG") ||
+			(w[i].kind == tokIdent && w[i].value == "set_config")
+		if !named || i+1 >= len(w) || w[i+1].kind != tokLParen {
+			continue
+		}
+		depth, arg, third := 0, 0, []token{}
+		for j := i + 1; j < len(w); j++ {
+			switch t := w[j]; {
+			case t.kind == tokLParen:
+				depth++
+				if depth == 1 {
+					continue
+				}
+			case t.kind == tokRParen:
+				depth--
+			case t.kind == tokComma && depth == 1:
+				arg++
+				continue
+			}
+			if depth == 0 {
+				break
+			}
+			if arg == 2 {
+				third = append(third, w[j])
+			}
+		}
+		if len(third) != 1 || third[0].kind != tokWord || third[0].up != "TRUE" {
+			return true
+		}
+	}
+	return false
+}
+
 // unsupportedStatement explains why a statement is refused in any file, or returns "".
 func unsupportedStatement(toks []token) (rule, msg string) {
 	w := words(toks)
@@ -312,6 +379,16 @@ func stringsIn(toks []token, labels map[string]int) []string {
 
 // createdTable returns the table a CREATE TABLE statement creates, or "". CREATE TABLE
 // IF NOT EXISTS returns "": the table may already exist and be in use.
+// createsTempTable reports a CREATE [GLOBAL | LOCAL] TEMP | TEMPORARY TABLE.
+func createsTempTable(toks []token) bool {
+	w := words(toks)
+	if w.up(0) != "CREATE" {
+		return false
+	}
+	i := w.skip(1, "GLOBAL", "LOCAL")
+	return (w.up(i) == "TEMP" || w.up(i) == "TEMPORARY") && w.up(w.skip(i+1, "UNLOGGED")) == "TABLE"
+}
+
 func createdTable(toks []token) string {
 	w := words(toks)
 	if w.up(0) != "CREATE" {

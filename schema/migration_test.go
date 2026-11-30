@@ -36,6 +36,8 @@ var analyzeCases = []analyzeCase{
 	{name: "unknown txmode value refused", sql: "-- atlas:txmode file\nSELECT 1;", refusals: []string{ruleTxmodeValue}},
 	{name: "empty txmode value refused", sql: "-- zentoris:txmode\nSELECT 1;", refusals: []string{ruleTxmodeValue}},
 	{name: "comment-only file", sql: "-- nothing yet\n", lint: []string{ruleEmptyFile}},
+	{name: "temp table in a txmode none file", sql: noTx + "CREATE TEMP TABLE IF NOT EXISTS s (id int);\nCREATE GLOBAL TEMPORARY TABLE IF NOT EXISTS g (id int);\nVACUUM t;", nonTx: true, lint: []string{ruleTempTable, ruleTempTable}},
+	{name: "temp table in a transactional file", sql: "CREATE TEMP TABLE s (id int);\nCREATE TABLE temp (id int);"},
 
 	// Non-transactional statements in a transactional file.
 	{name: "CONCURRENTLY only in a comment is accepted", sql: "-- Build it CONCURRENTLY later.\nCREATE INDEX i ON new_t (a); /* not CONCURRENTLY */", hazards: []string{ruleIndexLocks}},
@@ -127,6 +129,14 @@ var analyzeCases = []analyzeCase{
 	{name: "psql meta-command", sql: "\\connect other\nSELECT 1;", refusals: []string{ruleMetaCommand}},
 	{name: "COPY FROM STDIN", sql: "COPY t (a) FROM STDIN;", refusals: []string{ruleCopyStdin}},
 	{name: "COPY TO STDOUT is allowed", sql: "COPY t TO STDOUT;"},
+	{name: "session SET in a txmode none file", sql: noTx + "SET search_path = app;\nSET SESSION work_mem = '64MB';\nRESET ALL;\nSET ROLE app;\nSET SESSION AUTHORIZATION app;\nSET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;", nonTx: true,
+		refusals: []string{ruleSessionSetting, ruleSessionSetting, ruleSessionSetting, ruleSessionSetting, ruleSessionSetting, ruleSessionSetting}},
+	{name: "set_config for the session in a txmode none file", sql: noTx + "SELECT set_config('search_path', 'app', false);\nSELECT pg_catalog.set_config('role', 'x', false);\nCREATE TABLE IF NOT EXISTS t AS SELECT \"set_config\"('work_mem', '1MB', 0 = 1);\nSELECT set_config('a.b', 'c', is_local => true);\nSELECT set_config('a.b', set_config('a.c', 'd', false), true);", nonTx: true,
+		refusals: []string{ruleSessionSetting, ruleSessionSetting, ruleSessionSetting, ruleSessionSetting, ruleSessionSetting}},
+	{name: "set_config for the transaction in a txmode none file", sql: noTx + "SELECT set_config('search_path', 'app', true);\nSELECT pg_catalog.set_config('a.b', 'x(1, 2)', TRUE), set_config(lower('A.B'), 'y', true);", nonTx: true},
+	{name: "set_config for the session in a transactional file", sql: "SELECT set_config('search_path', 'app', false);"},
+	{name: "transaction-scoped SET in a txmode none file", sql: noTx + "SET LOCAL search_path = app;\nSET TRANSACTION READ WRITE;\nSET CONSTRAINTS ALL DEFERRED;", nonTx: true},
+	{name: "session SET in a transactional file", sql: "SET search_path = app;\nSET ROLE app;\nRESET ROLE;"},
 	{name: "SET standard_conforming_strings", sql: "SET standard_conforming_strings = on;", refusals: []string{ruleStringsSetting}},
 	{name: "SET LOCAL and SESSION standard_conforming_strings", sql: "SET LOCAL standard_conforming_strings TO off;\nSET SESSION standard_conforming_strings = on;", refusals: []string{ruleStringsSetting, ruleStringsSetting}},
 	{name: "set_config of standard_conforming_strings", sql: "SELECT set_config('standard_conforming_strings', 'off', false);", refusals: []string{ruleStringsSetting}},
@@ -350,5 +360,15 @@ func TestReadDir(t *testing.T) {
 	}
 	if _, err := ReadDir(filepath.Join(dir, "missing")); err == nil {
 		t.Error("want an error for a missing directory")
+	}
+}
+
+func TestAnalyzeFileSessionSettingHint(t *testing.T) {
+	rep := AnalyzeFile("001.sql", []byte(noTx+"SELECT set_config('search_path', 'app', false);"))
+	if len(rep.Refusals) != 1 {
+		t.Fatalf("refusals = %+v", rep.Refusals)
+	}
+	if m := rep.Refusals[0].Message; !strings.Contains(m, "every statement starts in a fresh session; schema-qualify names instead") {
+		t.Errorf("message = %q; want the fresh-session hint", m)
 	}
 }

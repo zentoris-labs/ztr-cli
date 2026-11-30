@@ -8,7 +8,7 @@
 //
 // Database access goes through database/sql with the pgx driver
 // (github.com/jackc/pgx/v5/stdlib), so callers hold a plain *sql.DB. Open opens and checks
-// a connection. Applying migrations is added in a later release; everything else in this
+// a connection and Apply applies a versioned file set to it; everything else in this
 // package is pure and touches neither a database nor the network.
 //
 // # Migration files
@@ -62,6 +62,11 @@
 //   - standard-conforming-strings: SET, SET LOCAL, RESET, ALTER ... SET or set_config of
 //     standard_conforming_strings, or any UPDATE of pg_settings; every file is read with
 //     it on.
+//   - session-setting: in a txmode none file, SET, SET SESSION, RESET, SET ROLE, SET
+//     SESSION AUTHORIZATION, SET SESSION CHARACTERISTICS, or set_config whose third
+//     argument is not the literal true. Every statement of such a file starts in a fresh
+//     session, without the setting; schema-qualify names instead. SET LOCAL,
+//     set_config(..., true), SET TRANSACTION and SET CONSTRAINTS stay allowed.
 //   - order (set): a file not in the parent sorts before a parent file.
 //   - changed (set): a parent file whose checksum differs.
 //   - limits (set): more than MaxFiles files or MaxTotalBytes bytes.
@@ -86,7 +91,9 @@
 // COLUMN / DROP COLUMN / DROP CONSTRAINT without their IF [NOT] EXISTS, ADD CONSTRAINT,
 // RENAME, ADD VALUE without IF NOT EXISTS), directive-not-in-header, empty-file and, for
 // a set, removed (a parent file missing from the set), opaque-body (a DO block, whose
-// contents no rule sees) and enum-value-used-in-transaction (in a transactional file, a
+// contents no rule sees), temp-table-in-txmode-none (a CREATE TEMP TABLE in a txmode
+// none file: every unit starts in a fresh session, so the table does not reach the next
+// unit) and enum-value-used-in-transaction (in a transactional file, a
 // statement other than another ADD VALUE whose string constant equals a label an earlier
 // ALTER TYPE ... ADD VALUE of the same file added: PostgreSQL refuses to use a new label
 // before it commits, but the string may be unrelated, so this only warns).
@@ -136,4 +143,101 @@
 // never exceeds MaxReportBytes. A refused set is a
 // normal report; Compile returns an error, and writes nothing, only for an unusable
 // request.
+//
+// # Applying
+//
+// Apply applies the pending files of a set, one step per file, and keeps its ledger in
+// the target database: the table zentoris.schema_migrations (name, checksum, kind,
+// status applied or running, statements_done, statements_digest, applied_at, run_id,
+// cleanup_target) and the one-row table zentoris.schema_state. A migration must not
+// change either; a ledger write that finds its row, or any row the run expects, gone
+// fails the run.
+//
+// A run holds one connection of the handle for its whole length, only for the session
+// advisory lock that keeps runs on one database apart. It polls for the lock without
+// waiting inside the server, so a waiting run holds no snapshot and no lock_timeout
+// applies to it. The connection turns off idle_session_timeout and
+// idle_in_transaction_session_timeout and is pinged while the run works; the run checks
+// that it still holds the lock before every unit of work and right before every COMMIT,
+// so a run that lost its lock commits nothing more. The lock needs a direct session to
+// PostgreSQL: behind a transaction-mode pooler the check refuses the run, but the session
+// lock may stay on the pooled server connection, so later runs wait until their
+// deadline; connect directly instead.
+//
+// The migrations run on sessions the run opens itself, with the connection settings of
+// the connection it took from the handle but outside its pool, so a handle limited to
+// one open connection is enough, and the handle's pool limit does not bound a run's
+// connections: a run uses one pooled connection and one session of its own at a time.
+// Only a handle from Open is fully supported: hooks of a handle built another way
+// (stdlib.OpenDB with OptionBeforeConnect and the like) are not applied to the run's own
+// sessions. A
+// server that refuses a new session for now (53300 too many connections, including a
+// role's CONNECTION LIMIT, or 57P03 cannot connect now) is asked again with backoff a
+// bounded number of times; then the run fails, and a later run resumes where it stopped.
+// Every session must reach the server that holds the lock - the same system identifier
+// and start time, or, when the role may not read the system identifier, the same start
+// time, address and port - or the run is refused (before anything was applied) or fails; with several hosts in the connection
+// settings a session could otherwise fall through to another server.
+// Every unit of work - a transactional file, and in a txmode none file each group of
+// statements that share a transaction and each statement that runs alone - gets a fresh
+// session, so a role, search_path or other setting never carries from one unit to the
+// next, and a resumed file behaves as one that was never interrupted. A unit's first
+// transaction reads the file's ledger row FOR UPDATE and fails the run if it changed
+// since the run read it. Every session turns transaction_timeout off (on servers that
+// have it), and every statement runs with a short lock_timeout and statement_timeout 0,
+// both set just before it, which a file, a role or a database setting cannot change; the run's context is its only time limit, and when it ends the
+// running statement is cancelled on the server. A lock timeout is retried with backoff a
+// bounded number of times. Statements go through the extended query protocol, one
+// command each. Ledger writes run after SET CONSTRAINTS ALL IMMEDIATE, so deferred
+// triggers fire under the file's own settings, and then with search_path pg_catalog as
+// the role the unit's session started as - which is also the role that creates the
+// ledger - whatever role a migration switched to. An error in the runner's own SQL is
+// reported with its SQLSTATE and a message, never with a position in the file.
+//
+// A transactional file and its ledger row commit together. A txmode none file records
+// the statements it has run with a digest of their texts and resumes after the last
+// one; it may change only in the statements it has not run yet, and it cannot be
+// removed from the set while it is partly applied. INVALID indexes a failed statement
+// left on its table are dropped, by the cleanup's own retries and once more after the
+// final failure; when that is not possible the result says so and the next run drops
+// them, as the ledger row names the statement's index. A CREATE INDEX that ends with its
+// index INVALID (also an IF NOT EXISTS that found one) has it dropped and runs again
+// within its attempts; the file never ends applied with it INVALID. A ledger file whose
+// checksum changed refuses the run.
+//
+// An empty ledger can adopt a DbUp journal (which stores bare file names) or a baseline
+// file; without either, only an empty database is migrated, by replaying every file. An
+// empty database holds nothing but the public schema, installed extensions and their
+// objects. Pending steps are applied only when the approval rule (all, additive-only,
+// none) or the approved step list allows every one of them, except during the initial
+// replay: from the run that found the database empty (with files or without) until a
+// run ends applied, every pending file is applied without approval, including files
+// added in the meantime. A replay that recorded no file in the ledger lasts only while
+// the database is still empty, and adopting or baselining ends it.
+//
+// The run returns a Result (format 1), with every list present:
+//
+//	{
+//	  "format": 1,
+//	  "runId": "<id>",
+//	  "verdict": "applied | up-to-date | needs-approval | refused | failed",
+//	  "emptyDatabase": false,
+//	  "initialReplay": false,
+//	  "adopted": {"tool": "dbup", "table": "public.app_schemaversions", "files": 12},
+//	  "steps": [{"name": "<name>.sql", "checksum": "sha256:<hex>", "transactional": true,
+//	             "destructive": false, "statements": 3, "resumedFrom": 0, "retries": 0,
+//	             "durationMs": 41}],
+//	  "pending": [{"name": "<name>.sql", "destructive": true, "approved": false}],
+//	  "notes": [{"rule": "missing", "file": "<name>.sql", "message": "..."}],
+//	  "errors": [{"sqlstate": "23505", "condition": "unique_violation",
+//	              "file": "<name>.sql", "statement": 2, "position": 15}],
+//	  "durationMs": 57
+//	}
+//
+// Errors, the Go error and every line written to ApplyInput.Log never carry text the
+// server wrote, which can hold values read from rows in any SQLSTATE class: no message,
+// DETAIL, HINT, CONTEXT or WHERE. A server error is reported by its SQLSTATE, its
+// condition name, the file, the statement index and the position of the error within the
+// statement; a NOTICE or WARNING by its severity and SQLSTATE. Only errors the runner
+// itself raises carry a message.
 package schema

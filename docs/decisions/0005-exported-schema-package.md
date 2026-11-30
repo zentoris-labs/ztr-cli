@@ -71,5 +71,14 @@ other consumer to copy it, and two copies of migration semantics drift.
 - Running the full test suite locally needs a PostgreSQL to cover `schema`, for example
   `docker run --rm -e POSTGRES_PASSWORD=<any> -p 5432:5432 postgres:17` with
   `ZENTORIS_TEST_DATABASE_URL=postgres://postgres:<any>@localhost:5432/postgres?sslmode=disable`.
-- Today the package only opens a connection; the migration engine is added in later changes
-  under the promise above.
+- The package opens a connection, checks migration files and applies them (Apply), all
+  under the promise above. Apply holds its advisory lock on one connection of the handle
+  and runs migrations on sessions it opens itself with the same connection settings, so
+  one open connection is enough and the handle's pool limit does not bound a run's
+  connections; hooks of a handle not built by Open (such as a per-connection password
+  hook) do not reach those sessions. It needs a direct session connection: behind a
+  transaction-mode pooler the lock check refuses the run, but the session lock may stay
+  on the pooled server connection, so later runs wait until their deadline. Its
+  integration tests create a throwaway database, and sometimes a role, per test, and one
+  makes a table a member of an installed extension, so the test role must be a superuser
+  (the `postgres` superuser of the container above is one).

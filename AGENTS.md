@@ -43,7 +43,7 @@ internal/
   config/          settings resolution (defaults < env < flags)
 schema/            EXPORTED library: PostgreSQL connection (Open); versioned SQL migration
                    files - splitter, txmode directive, checks and the JSON compile entry
-                   (Compile); applying migrations is being added here
+                   (Compile); applying them with a ledger in the target database (Apply)
                    (the module's only public Go API; pre-1.0 promise in docs/decisions/0005)
 ```
 
