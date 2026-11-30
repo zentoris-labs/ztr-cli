@@ -236,6 +236,27 @@ source of its own), regular files only (a symlink is not followed), and other fi
 are skipped rather than rejected. `--dry-run` lists what each component would publish, without a
 single request.
 
+### Schema migrations as files
+
+A database component's `schema` can likewise name a directory of SQL files instead of carrying them
+as a `files` map:
+
+```jsonc
+{ "id": "db", "kind": "database",
+  "schema": { "type": "versioned", "dir": "../services/my-api/db/migrations" } }
+```
+
+At publish time the `.sql` files in that directory are read and sent as `schema.files` (file name ->
+contents); `dir` never leaves your machine and every other `schema` field is sent as written. The
+read is flat and skips files that do not end in `.sql`. An entry that looks like a migration but
+cannot be published as one is refused rather than skipped, so no migration is silently left out: a
+name ending in `.SQL` or another letter case, a name starting with a dot (such as `._0001.sql`), a
+`.sql` entry that is not a regular file (a symlink or a directory), and a file that is not valid
+UTF-8 or contains a NUL byte. Unlike an inline source, this directory may sit above
+the definition file, but only inside the git work tree that holds it - the path is checked after
+symlinks are resolved. Outside a git work tree it must sit beneath the definition file. The limits
+are 2000 files, 2 MiB per file and 8 MiB in total.
+
 ## Building from source
 
 ```bash

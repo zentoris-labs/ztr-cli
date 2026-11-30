@@ -163,3 +163,36 @@ func TestParseProblem(t *testing.T) {
 		})
 	}
 }
+
+// A request body carries SQL and other text as written: no <-style escaping of <, > and &.
+func TestDoSendsTextUnescaped(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = string(b)
+	}))
+	defer srv.Close()
+
+	c := New(&config.Config{APIBase: srv.URL}, tokenResolver("fake-token"), "test")
+	body := map[string]string{"sql": "SELECT 1 WHERE a < b AND c > d -- & more"}
+	if err := c.Do(context.Background(), http.MethodPost, "/x", body, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, `"SELECT 1 WHERE a < b AND c > d -- & more"`) {
+		t.Errorf("body %q, want the text unescaped", got)
+	}
+}
+
+// A 413 names the cause rather than leaving the user with a bare status.
+func TestDoExplainsATooLargeRequest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}))
+	defer srv.Close()
+
+	c := New(&config.Config{APIBase: srv.URL}, tokenResolver("fake-token"), "test")
+	err := c.Do(context.Background(), http.MethodPost, "/x", map[string]string{"a": "b"}, "", nil)
+	if err == nil || !strings.Contains(err.Error(), "413") || !strings.Contains(err.Error(), "larger than the platform accepts") {
+		t.Fatalf("err = %v, want a 413 that says the request is too large", err)
+	}
+}

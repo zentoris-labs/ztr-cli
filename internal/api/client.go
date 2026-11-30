@@ -41,11 +41,15 @@ func New(cfg *config.Config, resolver *auth.Resolver, version string) *Client {
 func (c *Client) Do(ctx context.Context, method, path string, body any, ifMatch string, out any) error {
 	var rdr io.Reader
 	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
+		// SQL and HTML-like text in a definition travel as written: escaping <, > and & to \u003c and
+		// friends is only noise in the body (and six bytes per character against its size limit).
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(body); err != nil {
 			return err
 		}
-		rdr = bytes.NewReader(b)
+		rdr = &buf
 	}
 
 	// The platform serves its REST API under /api on the main host, so the client owns that prefix
@@ -77,6 +81,10 @@ func (c *Client) Do(ctx context.Context, method, path string, body any, ifMatch 
 	defer resp.Body.Close()
 
 	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		return fmt.Errorf("%w (the request is larger than the platform accepts; "+
+			"for a publish, the definition with its inlined files is too large)", parseProblem(resp.StatusCode, data))
+	}
 	if resp.StatusCode >= 400 {
 		return parseProblem(resp.StatusCode, data)
 	}

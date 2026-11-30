@@ -43,6 +43,11 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			"directory (.tf, .tfvars, .tf.json, .tfvars.json) is read and published as its contents.\n" +
 			"Nothing on disk is published that the directory does not hold - no subdirectory is descended\n" +
 			"into and no symlink followed.\n\n" +
+			"A component's `schema` may likewise give a `dir` instead of `files`: the .sql files in that\n" +
+			"directory are read and published as `files`. That directory may sit above this file, but\n" +
+			"only inside the git work tree holding it (with symlinks resolved); outside a work tree it\n" +
+			"must sit beneath this file. An entry that looks like a migration but cannot be one - a name\n" +
+			"ending in .SQL, a dot-name, a symlink or directory named *.sql, a NUL byte - is refused.\n\n" +
 			"Container images are resolved to digests first, because publish itself is network-free and\n" +
 			"only validates that every image is pinned. The ${...} form stays in the image reference and\n" +
 			"the digest is stamped beside it, so both what was written and what it locked to are kept.\n" +
@@ -88,7 +93,7 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 				fmt.Fprintf(out, "  publish %s -> POST /services/%s/versions (track %s)\n",
 					svc.Name, serviceID, track)
 				for _, source := range inlined {
-					fmt.Fprintf(out, "  inlined %s from %s\n", source.Component, source.Dir)
+					fmt.Fprintf(out, "  inlined %s from %s\n", source.label(), source.Dir)
 					for _, f := range source.Files {
 						fmt.Fprintf(out, "    %s (%d bytes)\n", f.Name, f.Bytes)
 					}
@@ -102,7 +107,8 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			progress := c.ErrOrStderr()
 
 			for _, source := range inlined {
-				fmt.Fprintf(progress, "inlined %s from %s (%d files)\n", source.Component, source.Dir, len(source.Files))
+				fmt.Fprintf(progress, "inlined %s from %s (%d files, %d bytes)\n",
+					source.label(), source.Dir, len(source.Files), source.bytes())
 			}
 			for _, image := range definition.UnpinnedImages() {
 				resolved, err := resolveImage(ctx, d, serviceID, image.Image, vars)
@@ -160,10 +166,27 @@ type inlinedSource struct {
 	Component string
 	Dir       string
 	Files     []catalog.InlinedFile
+	Schema    bool // a component's schema files, rather than its OpenTofu source
 }
 
-// inlineSources reads every inline tool source that names a directory and replaces it with the file
-// contents the platform stores. It runs before the image pass and before the dry-run report, because
+// label names what was inlined: an OpenTofu source by its component, a schema as that component's.
+func (s inlinedSource) label() string {
+	if s.Schema {
+		return "schema of " + s.Component
+	}
+	return s.Component
+}
+
+func (s inlinedSource) bytes() int {
+	n := 0
+	for _, f := range s.Files {
+		n += f.Bytes
+	}
+	return n
+}
+
+// inlineSources reads every inline tool source and component schema that names a directory and
+// replaces it with the file contents the platform stores. It runs before the image pass and before the dry-run report, because
 // it needs no network and a definition that cannot be assembled locally is not worth resolving
 // images for.
 func inlineSources(definition *catalog.Definition, baseDir string) ([]inlinedSource, error) {
@@ -178,6 +201,17 @@ func inlineSources(definition *catalog.Definition, baseDir string) ([]inlinedSou
 			return nil, fmt.Errorf("component %q: %w", dir.Component, err)
 		}
 		out = append(out, inlinedSource{Component: dir.Component, Dir: dir.Dir, Files: files})
+	}
+	schemas, err := definition.SchemaDirs()
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range schemas {
+		files, err := dir.Expand(baseDir)
+		if err != nil {
+			return nil, fmt.Errorf("component %q schema: %w", dir.Component, err)
+		}
+		out = append(out, inlinedSource{Component: dir.Component, Dir: dir.Dir, Files: files, Schema: true})
 	}
 	return out, nil
 }
