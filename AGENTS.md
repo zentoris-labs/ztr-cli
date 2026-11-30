@@ -41,8 +41,9 @@ internal/
   catalog/         parsing a committed service definition: shape and container images
   commands/        cobra command tree (auth, service, version)
   config/          settings resolution (defaults < env < flags)
-schema/            EXPORTED library: PostgreSQL connection (Open) today; versioned SQL
-                   migration support is being added here
+schema/            EXPORTED library: PostgreSQL connection (Open); versioned SQL migration
+                   files - splitter, txmode directive, checks and the JSON compile entry
+                   (Compile); applying migrations is being added here
                    (the module's only public Go API; pre-1.0 promise in docs/decisions/0005)
 ```
 

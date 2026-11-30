@@ -1,0 +1,119 @@
+{
+  "format": 1,
+  "type": "versioned",
+  "accepted": false,
+  "files": [
+    {
+      "name": "001_init.sql",
+      "checksum": "sha256:c7c0c4cd6a74e484791c253d9e623c435300cdb4bb08972baf200d252e6d0b82",
+      "new": false,
+      "transactional": true,
+      "statements": 1,
+      "refused": false,
+      "destructive": false,
+      "refusals": [],
+      "destructiveChanges": [],
+      "hazards": [],
+      "lint": []
+    },
+    {
+      "name": "002_accounts_email.sql",
+      "checksum": "sha256:da97d302144814b309509919a07cb98f8a41992ca04bca1f474478101def9083",
+      "new": false,
+      "transactional": false,
+      "statements": 1,
+      "refused": false,
+      "destructive": false,
+      "refusals": [],
+      "destructiveChanges": [],
+      "hazards": [],
+      "lint": [
+        {
+          "rule": "not-rerunnable",
+          "statement": 1,
+          "line": 3,
+          "message": "a failed CREATE INDEX CONCURRENTLY leaves an INVALID index behind, which IF NOT EXISTS then skips; drop it first with DROP INDEX CONCURRENTLY IF EXISTS; in a txmode none file a statement runs again when the file is retried after a failure"
+        }
+      ]
+    },
+    {
+      "name": "002a_late.sql",
+      "checksum": "sha256:fc5f11b4381a5ec8ca7792937a4043cbf85beaf1aa926207d655f10623bb809a",
+      "new": true,
+      "transactional": true,
+      "statements": 1,
+      "refused": false,
+      "destructive": false,
+      "refusals": [],
+      "destructiveChanges": [],
+      "hazards": [],
+      "lint": []
+    },
+    {
+      "name": "004_index.sql",
+      "checksum": "sha256:a5c33f082465449ad81ad35a8c58700d59245f14740548eba88cc832d4c244c9",
+      "new": true,
+      "transactional": true,
+      "statements": 1,
+      "refused": true,
+      "destructive": false,
+      "refusals": [
+        {
+          "rule": "non-transactional-statement",
+          "statement": 1,
+          "line": 2,
+          "message": "CREATE INDEX CONCURRENTLY cannot run inside a transaction; add -- zentoris:txmode none as the file's first line, or move the statement to its own file with that line"
+        }
+      ],
+      "destructiveChanges": [],
+      "hazards": [],
+      "lint": []
+    },
+    {
+      "name": "005_cleanup.sql",
+      "checksum": "sha256:083e36ebe5b13076cd634057cddf00b7a620f5ec58ba3ee7be94e97935999add",
+      "new": true,
+      "transactional": true,
+      "statements": 2,
+      "refused": false,
+      "destructive": true,
+      "refusals": [],
+      "destructiveChanges": [
+        {
+          "rule": "drop-table",
+          "statement": 1,
+          "line": 1,
+          "message": "DROP TABLE deletes a table and its data"
+        },
+        {
+          "rule": "delete-without-where",
+          "statement": 2,
+          "line": 2,
+          "message": "DELETE without a WHERE clause deletes every row of a table"
+        }
+      ],
+      "hazards": [],
+      "lint": []
+    }
+  ],
+  "refusals": [
+    {
+      "rule": "changed",
+      "file": "001_init.sql",
+      "message": "the file changed after it was published; a published migration must never change - restore it and put the change in a new file"
+    },
+    {
+      "rule": "order",
+      "file": "002a_late.sql",
+      "message": "the new file sorts before a file that is already published, so it would run out of order; rename it to sort after every published file"
+    }
+  ],
+  "lint": [
+    {
+      "rule": "removed",
+      "file": "003_legacy.sql",
+      "message": "the file was published before and is missing now; databases that applied it keep its changes"
+    }
+  ],
+  "omittedFindings": 0
+}
