@@ -1,0 +1,75 @@
+# 0005 - An exported `schema` package for applying SQL migrations to PostgreSQL
+
+- Status: Accepted
+- Date: 2026-11-30
+
+## Context
+
+`zentoris` is gaining support for a database whose schema is described by versioned SQL
+migration files: an ordered set of `*.sql` files, each applied once to a PostgreSQL database,
+with a record of which ones have run. The same logic - splitting files into statements,
+applying them in order and recording the result - is useful outside the `zentoris` binary,
+for example in a small program that applies the same migrations from a container.
+
+Until now every package in this module lives under `internal/`, so nothing in it is a Go API
+anyone else can import. Putting the migration logic under `internal/` too would force every
+other consumer to copy it, and two copies of migration semantics drift.
+
+## Decision
+
+**A new top-level package, `github.com/zentoris-labs/ztr-cli/schema`, exported on purpose.**
+
+1. **Why exported.** Applying migrations is the part of the CLI that other programs need to
+   reproduce exactly. One importable implementation means "what `zentoris` does" and "what
+   another program does" are the same code at a pinned version, not two readings of a spec.
+   Everything else (commands, auth, config, the API client) stays in `internal/`.
+
+2. **The versioning promise.** The package is versioned with the module's tags (currently
+   `v0.x`). Before `v1.0.0`:
+   - Any exported identifier in `schema` may change or be removed in a **minor** release
+     (`v0.N` -> `v0.N+1`). Each such change is listed in that release's notes.
+   - A **patch** release (`v0.N.x`) does not change the exported API in an incompatible way.
+   - Importers should pin an exact version.
+   - Nothing under `internal/` is promised at all.
+   Normal Go module semver rules apply from `v1.0.0` on.
+
+3. **The driver.** Database access is `database/sql` with the pgx driver
+   (`github.com/jackc/pgx/v5/stdlib`). Callers and the package exchange a plain `*sql.DB`,
+   which keeps the API free of driver types and lets other code that already speaks
+   `database/sql` share a connection. pgx is a maintained, pure-Go PostgreSQL driver and needs
+   no cgo, so the CLI keeps building as a static binary.
+
+   A database is named by a **URL** only (`postgres://` or `postgresql://`); libpq key=value
+   connection strings are not accepted. A URL may carry a password, so errors never quote
+   it. Reserved characters in the password and in a socket path must be percent-encoded:
+   `@` is accepted only as the single separator before the host, because a second `@`, or
+   one in the path, query or fragment, is what an unencoded `/`, `?`, `#` or `@` in a
+   password produces. Such a URL, or one that does not parse, is rejected with a fixed
+   error. A connection failure returns the driver's message as plain text (not a wrapped
+   driver error, except that a cancelled or expired context is wrapped). That message can
+   echo the user, database and query-parameter names and values the caller chose, never the
+   password.
+
+4. **Its tests need a real PostgreSQL - a deliberate exception.** The rest of this repository
+   fakes the network with an in-process `httptest` server. Migration behavior (transactions,
+   locks, what PostgreSQL accepts) cannot be faked credibly, so the `schema` package's
+   integration tests connect to a real database named by `ZENTORIS_TEST_DATABASE_URL`:
+   - Unset: those tests **skip**, so `go test ./...` still works on a machine without a
+     database.
+   - Set: they **must pass**; a set but unreachable URL fails the test rather than skipping.
+   - Unset while `CI=true`: they **fail**, so a CI job that lost its database cannot pass by
+     skipping.
+   - CI sets it to a throwaway `postgres` service container in the job that runs `go test`.
+   - It is a test-only variable, not a setting of the CLI, and is not documented as one.
+
+## Consequences
+
+- The module gains its first public Go API and its first database dependency (pgx and its
+  small set of transitive modules), checked by `govulncheck` in CI like everything else.
+- A breaking change to `schema` needs a minor version bump and a release-notes entry; changes
+  confined to `internal/` do not.
+- Running the full test suite locally needs a PostgreSQL to cover `schema`, for example
+  `docker run --rm -e POSTGRES_PASSWORD=<any> -p 5432:5432 postgres:17` with
+  `ZENTORIS_TEST_DATABASE_URL=postgres://postgres:<any>@localhost:5432/postgres?sslmode=disable`.
+- Today the package only opens a connection; the migration engine is added in later changes
+  under the promise above.

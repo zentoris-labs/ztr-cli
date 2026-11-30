@@ -41,6 +41,9 @@ internal/
   catalog/         parsing a committed service definition: shape and container images
   commands/        cobra command tree (auth, service, version)
   config/          settings resolution (defaults < env < flags)
+schema/            EXPORTED library: PostgreSQL connection (Open) today; versioned SQL
+                   migration support is being added here
+                   (the module's only public Go API; pre-1.0 promise in docs/decisions/0005)
 ```
 
 ## Conventions
@@ -67,7 +70,11 @@ internal/
   (e.g. a tunable retry interval) rather than reaching for globals in tests.
 - **Tests ship with the change.** Table-driven where it fits; a bug fix gets a regression
   test that fails before the fix. Network is faked with an in-process `httptest` server -
-  tests never reach a real endpoint.
+  tests never reach a real endpoint. **One exception:** tests of the `schema` package that
+  need a database run against a real PostgreSQL named by `ZENTORIS_TEST_DATABASE_URL` and
+  SKIP when it is unset (CI sets it to a `postgres` service container); a set but unreachable
+  URL fails the test, and so does an unset one when `CI=true`. That variable is test-only,
+  not a CLI setting.
 
 ## Commit and PR style
 
