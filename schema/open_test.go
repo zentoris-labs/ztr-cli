@@ -184,6 +184,13 @@ func TestOpenConnectErrorIsPlainText(t *testing.T) {
 	if errors.Unwrap(err) != nil {
 		t.Fatalf("connect error wraps %T; the API must not expose driver types", errors.Unwrap(err))
 	}
+	var ce *ConnectError
+	if !errors.As(err, &ce) {
+		t.Fatalf("error = %T %v, want a *ConnectError", err, err)
+	}
+	if ce.SQLState != "" || ce.Condition != "" {
+		t.Fatalf("SQLState, Condition = %q, %q for a refused dial, want both empty", ce.SQLState, ce.Condition)
+	}
 }
 
 func TestOpenCancelledContext(t *testing.T) {
@@ -220,9 +227,12 @@ func TestConnectError(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := connectError(tt.ctxErr, tt.text)
+			err := connectError(tt.ctxErr, errors.New(tt.text))
 			if err.Error() != tt.want {
 				t.Fatalf("error = %q\nwant      %q", err, tt.want)
+			}
+			if err.SQLState != "" || err.Condition != "" {
+				t.Fatalf("SQLState, Condition = %q, %q for a driver error, want both empty", err.SQLState, err.Condition)
 			}
 			if tt.ctxErr == nil && errors.Unwrap(err) != nil {
 				t.Fatalf("error wraps %v, want plain text", errors.Unwrap(err))
@@ -248,16 +258,23 @@ func TestOpenServerRefusalCarriesNoServerText(t *testing.T) {
 	missingDB := *u
 	missingDB.Path = "/ztr_no_such_database_9f2c"
 	tests := []struct {
-		name string
-		url  string
-		want string
+		name      string
+		url       string
+		want      string
+		sqlState  string
+		condition string
 		// texts the server's message would carry
 		never []string
 	}{
-		{"wrong password", wrongPassword.String(), "SQLSTATE 28P01 (invalid_password)",
+		{"wrong password", wrongPassword.String(), "SQLSTATE 28P01 (invalid_password)", "28P01", "invalid_password",
 			[]string{"password authentication", "wrong-password-not-real", "FATAL"}},
-		{"missing database", missingDB.String(), "SQLSTATE 3D000 (invalid_catalog_name)",
+		{"missing database", missingDB.String(), "SQLSTATE 3D000 (invalid_catalog_name)", "3D000", "invalid_catalog_name",
 			[]string{"does not exist", "ztr_no_such_database_9f2c", "FATAL"}},
+	}
+	// Neither the user, the host nor the database name may reach the text.
+	identity := []string{u.Hostname(), strings.TrimPrefix(u.Path, "/")}
+	if name := u.User.Username(); name != "" {
+		identity = append(identity, name)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -268,10 +285,25 @@ func TestOpenServerRefusalCarriesNoServerText(t *testing.T) {
 				_ = db.Close()
 				t.Fatalf("Open succeeded, want %s (the test server must check passwords)", tt.want)
 			}
-			if !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("error = %v, want it to name %s", err, tt.want)
+			if got, want := err.Error(), "schema: connect to database: the server refused the connection: "+tt.want; got != want {
+				t.Fatalf("error = %q\nwant      %q", got, want)
 			}
-			for _, s := range tt.never {
+			var ce *ConnectError
+			if !errors.As(err, &ce) {
+				t.Fatalf("error = %T %v, want a *ConnectError", err, err)
+			}
+			if ce.SQLState != tt.sqlState || ce.Condition != tt.condition || ce.Err != nil {
+				t.Fatalf("ConnectError = %+v, want SQLState %s, Condition %s, no Err", ce, tt.sqlState, tt.condition)
+			}
+			var pgErr *pgconn.PgError
+			var pgConnErr *pgconn.ConnectError
+			if errors.As(err, &pgErr) || errors.As(err, &pgConnErr) {
+				t.Fatalf("error exposes a driver error: %+v", err)
+			}
+			for _, s := range append(append([]string{}, tt.never...), identity...) {
+				if s == "" {
+					continue
+				}
 				if strings.Contains(err.Error(), s) {
 					t.Fatalf("error = %v, carries %q", err, s)
 				}
@@ -281,6 +313,9 @@ func TestOpenServerRefusalCarriesNoServerText(t *testing.T) {
 }
 
 func TestConnectText(t *testing.T) {
+	connectText := func(err error) string {
+		return strings.TrimPrefix(connectError(nil, err).Error(), "schema: connect to database: ")
+	}
 	server := fmt.Errorf("failed to connect: %w", &pgconn.PgError{Severity: "FATAL", Code: "28P01", Message: `password authentication failed for user "app"`})
 	if got, want := connectText(server), "the server refused the connection: SQLSTATE 28P01 (invalid_password)"; got != want {
 		t.Errorf("server error text = %q, want %q", got, want)
@@ -312,5 +347,23 @@ func TestOpenSelectOne(t *testing.T) {
 	}
 	if got != 1 {
 		t.Fatalf("SELECT 1 = %d, want 1", got)
+	}
+}
+
+// A ConnectError the caller builds has a text derived from its fields, never "".
+func TestConnectErrorFromFields(t *testing.T) {
+	tests := []struct {
+		err  *ConnectError
+		want string
+	}{
+		{&ConnectError{SQLState: "28P01"}, "schema: connect to database: the server refused the connection: SQLSTATE 28P01"},
+		{&ConnectError{SQLState: "28P01", Condition: "invalid_password"}, "schema: connect to database: the server refused the connection: SQLSTATE 28P01 (invalid_password)"},
+		{&ConnectError{Err: context.Canceled}, "schema: connect to database: the connection failed: context canceled"},
+		{&ConnectError{}, "schema: connect to database: the connection failed"},
+	}
+	for _, tt := range tests {
+		if got := tt.err.Error(); got != tt.want {
+			t.Errorf("%+v: Error() = %q, want %q", *tt.err, got, tt.want)
+		}
 	}
 }

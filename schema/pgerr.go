@@ -10,6 +10,22 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// ErrOtherServer is the error of a run one of whose sessions reached another server than
+// the one holding the run's lock, as a connection setting that names several hosts, or a
+// pooler or proxy in front of several servers, can do. It is the only refusal that can
+// clear on a retry; every other refusal is deterministic. It ends the run as refused
+// when it happens while the run plans, and as failed when it happens in a later unit,
+// so match it by errors.Is on the error Apply returns or on an entry of Result.Errors,
+// or by the entry's Code, CodeOtherServer - never by the verdict or the text.
+var ErrOtherServer = errors.New("schema: " + otherServerMessage)
+
+// otherServerMessage is ErrOtherServer's text without the package prefix, as
+// RunError.Message carries it.
+const otherServerMessage = "a session of the run reached another server than the one holding the run's lock; name one server in the connection settings"
+
+// CodeOtherServer is RunError.Code for ErrOtherServer.
+const CodeOtherServer = "other-server"
+
 // RunError is one error of a migration run. It never carries text the database server
 // wrote: any server message, DETAIL, HINT, CONTEXT or WHERE can hold values read from
 // rows (a failed cast echoes its input, a missing relation its name), in any SQLSTATE
@@ -32,6 +48,15 @@ type RunError struct {
 	// Message explains an error the runner itself raised (a refusal, a lost lock, a lost
 	// connection). It is never the server's message.
 	Message string `json:"message,omitempty"`
+	// Code is a stable name for an error a caller may act on; empty for any other.
+	// Today the only one is CodeOtherServer.
+	Code string `json:"code,omitempty"`
+}
+
+// Is reports whether e is the error target names: ErrOtherServer matches an error whose
+// Code is CodeOtherServer.
+func (e RunError) Is(target error) bool {
+	return target == ErrOtherServer && e.Code == CodeOtherServer
 }
 
 // Error renders the error as one line.
@@ -122,6 +147,8 @@ func filterError(err error, file string, statement int) RunError {
 		re.Message = "the run's deadline passed"
 	case errors.Is(err, context.Canceled):
 		re.Message = "the run was cancelled"
+	case errors.Is(err, ErrOtherServer):
+		re.Code, re.Message = CodeOtherServer, otherServerMessage
 	case errors.As(err, &refused):
 		re.SQLState, re.Condition = refused.code, conditionNames[refused.code]
 		re.Message = fmt.Sprintf("the server refused a new session %d times; the next unit did not start, and a later run resumes from there", refused.attempts)

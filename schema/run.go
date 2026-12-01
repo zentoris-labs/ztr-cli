@@ -362,10 +362,6 @@ func identity(start, addr, port, system string) string {
 	return "started " + start + " at " + addr + " port " + port
 }
 
-// errOtherServer is the error of a unit whose session reached another server than the
-// lock's.
-var errOtherServer = &runnerError{"a session of the run reached another server than the one holding the run's lock; name one server in the connection settings"}
-
 // advisoryLockKey's halves, as pg_locks shows a bigint advisory lock.
 var advisoryLockHalves = func() [2]string {
 	k := uint64(advisoryLockKey)
@@ -488,7 +484,7 @@ func (r *runner) session(ctx context.Context) {
 		}
 		return nil
 	}); err != nil {
-		if errors.Is(err, errOtherServer) {
+		if errors.Is(err, ErrOtherServer) {
 			r.refuse(filterError(err, "", 0))
 			return
 		}
@@ -641,10 +637,15 @@ func (r *runner) unit(ctx context.Context, control bool, fn func() error) error 
 	defer release()
 	r.pc = c
 	defer r.rollback(ctx)
-	if id, err := serverIdentity(ctx, r.query); err != nil {
+	id, err := serverIdentity(ctx, r.query)
+	if err != nil {
 		return err
-	} else if id != r.server {
-		return errOtherServer
+	}
+	if h := r.in.hooks; h != nil && h.unitServer != nil {
+		id = h.unitServer(id)
+	}
+	if id != r.server {
+		return ErrOtherServer
 	}
 	// A setting of its own, before any transaction: servers before 17 do not know it.
 	var pgErr *pgconn.PgError

@@ -94,6 +94,9 @@ type applyHooks struct {
 	// onKeepAlive runs after each one.
 	keepAliveEvery time.Duration
 	onKeepAlive    func()
+	// unitServer rewrites the server identity a unit's session reports, so a test can
+	// make a unit's session look like it reached another server than the lock's.
+	unitServer func(id string) string
 }
 
 // Run defaults: a short lock_timeout, a bounded number of attempts and a capped

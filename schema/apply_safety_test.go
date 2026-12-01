@@ -768,10 +768,69 @@ func TestApplyUnitMustReachTheLockServer(t *testing.T) {
 			t.Error("the unit ran on another server")
 			return nil
 		})
-		if !errors.Is(err, errOtherServer) {
+		if !errors.Is(err, ErrOtherServer) {
 			t.Fatalf("unit error = %v, want the other-server error", err)
 		}
 	})
+}
+
+// A run whose session reached another server than the lock's is refused with an error
+// that errors.Is matches as ErrOtherServer, on the returned error and on the Result's
+// entry, whose Code says so in the JSON too; a deterministic refusal does not match.
+func TestApplyOtherServerIsTyped(t *testing.T) {
+	d := newTestDB(t)
+	hooks := fastHooks()
+	hooks.unitServer = func(id string) string { return id + " elsewhere" }
+	r := d.apply(ApplyInput{Files: files("001_t.sql", createT), hooks: hooks})
+	wantVerdict(t, r, VerdictRefused)
+	if !errors.Is(r.err, ErrOtherServer) {
+		t.Fatalf("Apply error = %v, want one matching ErrOtherServer", r.err)
+	}
+	if len(r.res.Errors) != 1 || !errors.Is(r.res.Errors[0], ErrOtherServer) || r.res.Errors[0].Code != CodeOtherServer {
+		t.Fatalf("errors = %+v, want one with code %q", r.res.Errors, CodeOtherServer)
+	}
+	wantEqual(t, "text", r.err.Error(), "schema: a session of the run reached another server than the one holding the run's lock; name one server in the connection settings")
+	b, err := json.Marshal(r.res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Result
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"code":"other-server"`) || !errors.Is(back.Errors[0], ErrOtherServer) {
+		t.Fatalf("JSON %s does not carry the other-server code", b)
+	}
+
+	// A deterministic refusal: a ledger file whose content changed.
+	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
+	changed := d.apply(ApplyInput{Files: files("001_t.sql", createT+"\n-- changed")})
+	wantVerdict(t, changed, VerdictRefused)
+	if errors.Is(changed.err, ErrOtherServer) || changed.res.Errors[0].Code != "" {
+		t.Fatalf("a changed-checksum refusal matches ErrOtherServer: %+v", changed.res.Errors)
+	}
+}
+
+// A later unit, after planning, whose session reached another server ends the run as
+// failed, not refused - with the same error kind and code.
+func TestApplyOtherServerInALaterUnit(t *testing.T) {
+	d := newTestDB(t)
+	hooks := fastHooks()
+	var units atomic.Int32
+	hooks.unitServer = func(id string) string {
+		if units.Add(1) > 1 { // the first unit plans the run
+			return id + " elsewhere"
+		}
+		return id
+	}
+	r := d.apply(ApplyInput{Files: files("001_t.sql", createT), hooks: hooks})
+	wantVerdict(t, r, VerdictFailed)
+	if units.Load() < 2 {
+		t.Fatalf("%d units ran, want the planning unit and a later one", units.Load())
+	}
+	if !errors.Is(r.err, ErrOtherServer) || r.res.Errors[0].Code != CodeOtherServer {
+		t.Fatalf("errors = %+v, want the other-server error with code %q", r.res.Errors, CodeOtherServer)
+	}
 }
 
 // The lock connection's keep-alive runs while units run, also while a statement is

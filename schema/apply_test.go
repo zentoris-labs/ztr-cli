@@ -716,6 +716,7 @@ func TestFilterError(t *testing.T) {
 		{"cancelled", fmt.Errorf("x: %w", context.Canceled), RunError{File: "f.sql", Statement: 2, Message: "the run was cancelled"}},
 		{"deadline", fmt.Errorf("x: %w", context.DeadlineExceeded), RunError{File: "f.sql", Statement: 2, Message: "the run's deadline passed"}},
 		{"other", errors.New("server said: rowprobevalue"), RunError{File: "f.sql", Statement: 2, Message: "the connection to the database failed"}},
+		{"other server", ErrOtherServer, RunError{File: "f.sql", Statement: 2, Code: CodeOtherServer, Message: otherServerMessage}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -725,6 +726,19 @@ func TestFilterError(t *testing.T) {
 	wantEqual(t, "text", RunError{SQLState: "42P01", Condition: "undefined_table", File: "f.sql", Statement: 2, Position: 15}.Error(), "schema: f.sql statement 2: SQLSTATE 42P01 (undefined_table) at position 15")
 	wantEqual(t, "text", RunError{SQLState: "23505", File: "f.sql", Statement: 2}.Error(), "schema: f.sql statement 2: SQLSTATE 23505")
 	wantEqual(t, "text", RunError{Message: "m"}.Error(), "schema: m")
+}
+
+func TestRunErrorIsOtherServer(t *testing.T) {
+	other := filterError(ErrOtherServer, "", 0)
+	wantEqual(t, "is other server", errors.Is(other, ErrOtherServer), true)
+	wantEqual(t, "wrapped", errors.Is(fmt.Errorf("apply: %w", other), ErrOtherServer), true)
+	wantEqual(t, "text", other.Error(), ErrOtherServer.Error())
+	wantEqual(t, "sentinel text", ErrOtherServer.Error(), "schema: a session of the run reached another server than the one holding the run's lock; name one server in the connection settings")
+	for _, e := range []RunError{{Message: otherServerMessage}, {Code: "something-else"}, filterError(runnerErrorf("refused"), "", 0)} {
+		if errors.Is(e, ErrOtherServer) {
+			t.Errorf("%+v matches ErrOtherServer", e)
+		}
+	}
 }
 
 func TestNoticeLine(t *testing.T) {

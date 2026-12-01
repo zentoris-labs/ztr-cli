@@ -21,7 +21,7 @@ func newSchemaLintCmd() *cobra.Command {
 			"splitting, the transaction-mode directive, refusals, destructive changes, lock hazards and\n" +
 			"other warnings - and prints the report as JSON. It exits non-zero when the set is refused.\n" +
 			"It reads only the directory: no database and no network.",
-		Args: schemaNoArgs,
+		Args: noArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			files, err := readMigrationDir(dir)
 			if err != nil {
@@ -41,7 +41,7 @@ func newSchemaLintCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.SetFlagErrorFunc(schemaFlagError)
+	cmd.SetFlagErrorFunc(flagError)
 	cmd.Flags().StringVar(&dir, "dir", "", "directory holding the *.sql migration files (required)")
 	return cmd
 }

@@ -36,7 +36,7 @@ func newSchemaApplyCmd() *cobra.Command {
 			"(PGUSER, PGPASSWORD, PGDATABASE, ...), as with any libpq client. A database that already\n" +
 			"has a schema but no ledger is refused unless --adopt-dbup-table or --baseline says which\n" +
 			"files it already holds.",
-		Args: schemaNoArgs,
+		Args: noArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			// Resolved here, not as the flag's default, so --help never prints the URL. A blank
 			// flag falls back to the environment like an absent one.
@@ -103,7 +103,7 @@ func newSchemaApplyCmd() *cobra.Command {
 			}
 		},
 	}
-	cmd.SetFlagErrorFunc(schemaFlagError)
+	cmd.SetFlagErrorFunc(flagError)
 	f := cmd.Flags()
 	f.StringVar(&dir, "dir", "", "directory holding the *.sql migration files (required)")
 	f.StringVar(&databaseURL, "database-url", "", "postgres:// URL of the target database (env "+databaseURLEnv+")")

@@ -240,4 +240,16 @@
 // condition name, the file, the statement index and the position of the error within the
 // statement; a NOTICE or WARNING by its severity and SQLSTATE. Only errors the runner
 // itself raises carry a message.
+//
+// An error's "code" is a stable name for an error a caller may act on, and is omitted
+// for any other. The only one is "other-server" (CodeOtherServer): a session of the run
+// reached another server than the one holding the run's lock. It is the only refusal
+// that can clear on a retry; every other refusal is deterministic. It may arrive with the
+// verdict refused (while the run plans) or failed (in a later unit), so match it by
+// errors.Is(err, ErrOtherServer) on the error Apply returns or on an entry of
+// Result.Errors, or by the code - never by the verdict or the message text.
+//
+// Open reports a failed connection as a *ConnectError; match it with errors.As and read
+// its SQLState and Condition rather than its text, which for a failure other than a
+// server refusal keeps the driver's description of the attempt (never the password).
 package schema

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net"
 	neturl "net/url"
 	"os"
@@ -89,7 +90,7 @@ func TestSchemaLintBadDir(t *testing.T) {
 		want string
 	}{
 		{"no dir", []string{"lint"}, "--dir is required"},
-		{"missing dir", []string{"lint", "--dir", filepath.Join(t.TempDir(), "nope")}, "read migrations"},
+		{"missing dir", []string{"lint", "--dir", filepath.Join(t.TempDir(), "nope")}, "--dir: not found"},
 		{"invalid name", []string{"lint", "--dir", migrationDir(t, map[string]string{"0001.SQL": "SELECT 1;"})}, "0001.SQL"},
 		{"empty directory", []string{"lint", "--dir", migrationDir(t, map[string]string{})}, "holds no *.sql migration files"},
 		{"no sql files", []string{"lint", "--dir", migrationDir(t, map[string]string{"README.md": "x"})}, "holds no *.sql migration files"},
@@ -105,6 +106,84 @@ func TestSchemaLintBadDir(t *testing.T) {
 				t.Errorf("stdout = %q, want nothing", stdout)
 			}
 		})
+	}
+}
+
+// TestPathValuesAreNeverPrinted: a --dir or --file that cannot be read is reported by the
+// flag and the kind of failure, never by its value, which may be a database URL with its
+// password swapped in from another flag - with a scheme or without. A value that only
+// looks like a URL is still read as a path.
+func TestPathValuesAreNeverPrinted(t *testing.T) {
+	isolate(t)
+	t.Setenv(databaseURLEnv, "")
+	const secret = "pw-probe-not-real-51aa"
+	url := "postgres://app:" + secret + "@db.example.test/app"
+	bare := "app:" + secret + "@db.example.test/app"
+	t.Chdir(t.TempDir())
+	// A relative path that names a directory with the URL's text and no *.sql files.
+	existing := "postgresql://app:" + secret + "@here.example.test/app"
+	if err := os.MkdirAll(existing, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("plain-"+secret, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"schema", "lint", "--dir", url}, "--dir: not found"},
+		{[]string{"schema", "lint", "--dir=" + bare}, "--dir: not found"},
+		{[]string{"schema", "lint", "--dir", existing}, "--dir holds no *.sql migration files"},
+		{[]string{"schema", "lint", "--dir", "plain-" + secret}, "--dir: not a directory"},
+		{[]string{"schema", "apply", "--dir", url, "--database-url", "postgres://localhost/x"}, "--dir: not found"},
+		{[]string{"service", "publish", "--file", url, "--service-id", "svc_123"}, "--file: not found"},
+		{[]string{"service", "publish", "--file", bare, "--service-id", "svc_123"}, "--file: not found"},
+		{[]string{"service", "publish", "--file", existing, "--service-id", "svc_123"}, "--file: is a directory"},
+	}
+	if os.Geteuid() != 0 {
+		locked := "locked-" + secret
+		if err := os.Mkdir(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+		tests = append(tests, struct {
+			args []string
+			want string
+		}{[]string{"schema", "lint", "--dir", locked}, "--dir: permission denied"})
+	}
+	for _, tt := range tests {
+		stdout, stderr, err := runRootSplit(t, tt.args...)
+		if err == nil || err.Error() != tt.want {
+			t.Errorf("%v: err = %v, want %q", tt.args[:2], err, tt.want)
+			continue
+		}
+		if strings.Contains(stdout+stderr+err.Error(), secret) {
+			t.Errorf("%v prints the value:\n%s%s", tt.args[:2], stdout, stderr)
+		}
+	}
+
+	// C://migrations is a path (C:/migrations), not a refused URL.
+	if err := os.MkdirAll(filepath.Join("C:", "migrations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("C:", "migrations", "0001_a.sql"), []byte("SELECT 1;\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runRootSplit(t, "schema", "lint", "--dir", "C://migrations"); err != nil {
+		t.Fatalf("lint --dir C://migrations: %v, want it read as a path", err)
+	}
+}
+
+// A file inside --dir that cannot be read is named by its base name only.
+func TestPathErrorNamesAFileInsideByBaseName(t *testing.T) {
+	err := pathError("--dir", "/a/b", &fs.PathError{Op: "open", Path: "/a/b/0001_x.sql", Err: fs.ErrPermission})
+	if err.Error() != "--dir: 0001_x.sql: permission denied" {
+		t.Fatalf("err = %v", err)
+	}
+	other := errors.New("schema: read migrations: \"0001.SQL\": bad name")
+	if pathError("--dir", "/a/b", other) != other {
+		t.Fatal("an error that is not about a path changed")
 	}
 }
 

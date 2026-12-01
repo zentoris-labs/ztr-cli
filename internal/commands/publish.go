@@ -82,7 +82,7 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			"A version published as ready whose report cannot be read exits 0 with a warning. Reading\n" +
 			"the compile result needs the main:services:read scope.\n\n" +
 			"Authenticates with any configured credential source (see `zentoris auth status`).",
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			if file == "" {
 				return fmt.Errorf("--file is required")
@@ -96,7 +96,7 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			}
 			raw, err := os.ReadFile(file)
 			if err != nil {
-				return err
+				return pathError("--file", file, err)
 			}
 			svc, err := catalog.Parse(raw)
 			if err != nil {

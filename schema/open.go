@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -35,12 +34,12 @@ var ErrInvalidURL = errors.New("schema: invalid connection URL or PG* setting")
 // would move part of the password into a field an error message prints.
 //
 // No returned error quotes the URL: an empty one yields ErrEmptyURL, and one that is
-// rejected as above or does not parse yields ErrInvalidURL. A connection the server
-// refused (a failed password, a database that does not exist) is reported by its SQLSTATE
-// and condition name only, never the server's text. Any other connection failure (a
-// refused dial, a TLS failure) returns the driver's message, which can echo the user,
-// database and query-parameter names and values the caller chose but never the password.
-// When ctx ended, the error wraps ctx.Err().
+// rejected as above or does not parse yields ErrInvalidURL. A failed connection yields a
+// *ConnectError: one the server refused (a failed password, a database that does not
+// exist) is reported by its SQLSTATE and condition name only, never the server's text.
+// Any other connection failure (a refused dial, a TLS failure) carries the driver's
+// message, which can echo the user, database and query-parameter names and values the
+// caller chose but never the password. When ctx ended, the error wraps ctx.Err().
 func Open(ctx context.Context, url string) (*sql.DB, error) {
 	url = strings.TrimSpace(url)
 	if url == "" {
@@ -57,39 +56,92 @@ func Open(ctx context.Context, url string) (*sql.DB, error) {
 	db := stdlib.OpenDB(*cfg)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return nil, connectError(ctx.Err(), connectText(err))
+		return nil, connectError(ctx.Err(), err)
 	}
 	return db, nil
 }
 
-// connectText is the text of a failed connection: for an error the server sent, only its
-// SQLSTATE and condition name, because the server's message can echo names and values
-// (and is localized); otherwise the driver's own message.
-func connectText(err error) string {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		text := "the server refused the connection: SQLSTATE " + pgErr.Code
-		if name := conditionNames[pgErr.Code]; name != "" {
-			text += " (" + name + ")"
-		}
-		return text
-	}
-	return err.Error()
+// ConnectError is the error Open returns when it cannot connect. Callers test for it
+// with errors.As.
+//
+// When the server refused the connection (a failed password, a database that does not
+// exist), SQLState and Condition name the refusal and Error() is only those two, because
+// the server's message can echo names and values (and is localized). Otherwise SQLState
+// and Condition are empty and Error() keeps the driver's description of the connection
+// attempt, which can name the user, database, host address and query parameters the
+// caller chose, but never the password. A caller that must not log the host or user
+// logs SQLState and Condition rather than Error().
+//
+// No field holds the URL, user, host or database name.
+type ConnectError struct {
+	// SQLState is PostgreSQL's five-character error code of a refusal the server sent,
+	// for example "28P01"; empty when the server sent none.
+	SQLState string
+	// Condition is the SQLSTATE's condition name, for example "invalid_password"; empty
+	// when SQLState is empty or not a code PostgreSQL 17 documents.
+	Condition string
+	// Err carries only the context's error (context.Canceled or
+	// context.DeadlineExceeded) when the context ended, else nil; Unwrap returns it. It is
+	// never a driver error: a refused dial or a TLS failure is told apart only by the
+	// text.
+	Err error
+
+	text string
 }
 
-// connectError builds the error Open returns for a failed connection: the driver's text,
-// not a wrapped driver error, so the API stays free of driver types - except that a
-// finished context is wrapped so callers can test for cancellation and deadlines. The
-// driver text usually ends with the context error already; that tail is not repeated.
-func connectError(ctxErr error, text string) error {
+// Error renders the failure as one line starting "schema: connect to database: ". For a
+// ConnectError built by the caller, without Open's text, it is derived from the fields.
+func (e *ConnectError) Error() string {
+	if e.text != "" {
+		return e.text
+	}
+	text := "the connection failed"
+	if e.SQLState != "" {
+		text = refusalText(e.SQLState, e.Condition)
+	}
+	return connectErrorText(e.Err, text)
+}
+
+// Unwrap returns Err.
+func (e *ConnectError) Unwrap() error { return e.Err }
+
+// connectError builds the error Open returns for a failed connection err, with ctxErr
+// the context's error at that point. The driver text usually ends with the context
+// error already; that tail is not repeated.
+func connectError(ctxErr, err error) *ConnectError {
+	e := &ConnectError{Err: ctxErr}
+	text := err.Error()
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		e.SQLState, e.Condition = pgErr.Code, conditionNames[pgErr.Code]
+		text = refusalText(e.SQLState, e.Condition)
+	}
+	e.text = connectErrorText(ctxErr, text)
+	return e
+}
+
+// refusalText is the text of a connection the server refused: its SQLSTATE and
+// condition name only.
+func refusalText(sqlState, condition string) string {
+	text := "the server refused the connection: SQLSTATE " + sqlState
+	if condition != "" {
+		text += " (" + condition + ")"
+	}
+	return text
+}
+
+// connectErrorText is the text of a failed connection: text, the failure without the
+// "schema: connect to database: " prefix, with the context error appended once.
+func connectErrorText(ctxErr error, text string) string {
+	const prefix = "schema: connect to database: "
 	if ctxErr == nil {
-		return errors.New("schema: connect to database: " + text)
+		return prefix + text
 	}
 	text = strings.TrimRight(strings.TrimSuffix(text, ctxErr.Error()), ": ")
 	if text == "" {
-		return fmt.Errorf("schema: connect to database: %w", ctxErr)
+		return prefix + ctxErr.Error()
 	}
-	return fmt.Errorf("schema: connect to database: %s: %w", text, ctxErr)
+	return prefix + text + ": " + ctxErr.Error()
 }
 
 // normalizeScheme reports whether url starts with postgres:// or postgresql://, in any
