@@ -262,6 +262,22 @@ the definition file, but only inside the git work tree that holds it - the path 
 symlinks are resolved. Outside a git work tree it must sit beneath the definition file. The limits
 are 2000 files, 2 MiB per file and 8 MiB in total.
 
+The platform compiles a published version's schema, and `service publish` waits for that compile
+(at most 10 minutes). It prints the compile report on stderr - refusals, files flagged as
+destructive, lock hazards and warnings, each with the fix the platform suggests, such as the line to
+add - and adds the outcome (`schema.status`, `schema.report`) to its JSON result. It exits non-zero
+when the schema was rejected, when the wait ran out, and when the result could not be read; the
+version is already published in each case, so publishing again adds a new version rather than
+retrying this one. Read failures that pass (the network, a 5xx, a 429) are retried within the wait,
+and an interrupt (Ctrl-C) stops the wait but still prints the result. Reading the compile result
+needs the `main:services:read` scope; when the publish already reported the schema as ready, a
+report that cannot be read is only a warning and the exit status is 0.
+
+The JSON result is printed on failure too, so the published version's id is never lost - which
+means a pipeline must not take a printed result for success. Check the exit status (with
+`set -o pipefail` when piping the output, e.g. into `jq`) or check that `.schema.status` is
+`"ready"`.
+
 ### Checking and applying migrations locally
 
 `schema lint` and `schema apply` work on the same kind of directory, with no login and no API

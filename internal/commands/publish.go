@@ -1,11 +1,14 @@
 package commands
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -19,6 +22,18 @@ type publishedVersion struct {
 	Track         string `json:"track"`
 	VersionID     string `json:"versionId"`
 	VersionNumber int    `json:"versionNumber"`
+	// Schema is where the version's schema compile ended, with its report; absent when the
+	// version declares no schema.
+	Schema *publishedSchema `json:"schema,omitempty"`
+}
+
+// publishedSchema is the compile outcome in the JSON result. The steps' SQL is left out: it is
+// the published files again.
+type publishedSchema struct {
+	Status string          `json:"status"`
+	Type   string          `json:"type,omitempty"`
+	Hash   string          `json:"hash,omitempty"`
+	Report json.RawMessage `json:"report,omitempty"`
 }
 
 func newServicePublishCmd(d *deps) *cobra.Command {
@@ -56,6 +71,16 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			"reports none.\n\n" +
 			"Publish one service per call. Several services are several calls, independent of each\n" +
 			"other, so one failing leaves the rest untouched.\n\n" +
+			"A version with a managed schema is compiled by the platform after it is published. publish\n" +
+			"waits for that compile (at most 10 minutes), prints its report on stderr - refusals, files\n" +
+			"flagged as destructive, lock hazards and warnings, each with the fix the platform suggests -\n" +
+			"and adds the outcome to its JSON result. It exits non-zero when the schema was rejected,\n" +
+			"when the wait ran out, and when the result could not be read; in each case the version is\n" +
+			"already published, so publishing again adds another version rather than retrying this one.\n" +
+			"The JSON result is printed on failure too, so the version id is never lost: a pipeline must\n" +
+			"check the exit status (set -o pipefail when piping it) or that .schema.status is \"ready\".\n" +
+			"A version published as ready whose report cannot be read exits 0 with a warning. Reading\n" +
+			"the compile result needs the main:services:read scope.\n\n" +
 			"Authenticates with any configured credential source (see `zentoris auth status`).",
 		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
@@ -103,7 +128,12 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 				return nil
 			}
 
-			ctx := c.Context()
+			// A signal while publish waits for the schema compile still prints the published
+			// version; once the first one has landed the handler is dropped, so a second one
+			// kills the process.
+			ctx, stop := signal.NotifyContext(c.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			go func() { <-ctx.Done(); stop() }()
 			progress := c.ErrOrStderr()
 
 			for _, source := range inlined {
@@ -136,20 +166,67 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 				ID            string `json:"id"`
 				Track         string `json:"track"`
 				VersionNumber int    `json:"versionNumber"`
+				SchemaStatus  string `json:"schemaStatus"`
 			}
 			path := "/services/" + url.PathEscape(serviceID) + "/versions"
 			if err := d.api.Do(ctx, http.MethodPost, path, body, "", &out); err != nil {
 				return fmt.Errorf("publish %q: %w", svc.Name, err)
 			}
-			fmt.Fprintf(progress, "published %s %s-%d\n", svc.Name, out.Track, out.VersionNumber)
+			fmt.Fprintf(progress, "published %s %s-%d (version %s)\n", svc.Name, out.Track, out.VersionNumber, out.ID)
 
-			return render(c, publishedVersion{
+			result := publishedVersion{
 				Service:       svc.Name,
 				ServiceID:     serviceID,
 				Track:         out.Track,
 				VersionID:     out.ID,
 				VersionNumber: out.VersionNumber,
-			})
+			}
+			// No schema status: the version declares no schema (or the platform predates schemas),
+			// and there is nothing to wait for.
+			if out.SchemaStatus == "" {
+				return renderSchema(c, result)
+			}
+			wait := schemaWait{d: d, progress: progress, serviceID: serviceID, versionID: out.ID, postStatus: out.SchemaStatus}
+			compiled, err := wait.wait(ctx)
+			switch {
+			case err != nil && ctx.Err() == nil && out.SchemaStatus == schemaReady:
+				// The publish already said ready; only the report is missing.
+				fmt.Fprintf(progress, "warning: the schema is ready, but its compile report could not be read: %v\n", err)
+				result.Schema = &publishedSchema{Status: schemaReady}
+				return renderSchema(c, result)
+			case err != nil && ctx.Err() == nil && out.SchemaStatus == schemaRejected:
+				result.Schema = &publishedSchema{Status: schemaRejected}
+				if rerr := renderSchema(c, result); rerr != nil {
+					return rerr
+				}
+				return fmt.Errorf("%w; its compile report could not be read: %w", errSchemaRejected, err)
+			case err != nil:
+				// The version exists either way: print its id for the pipeline before failing.
+				result.Schema = &publishedSchema{Status: out.SchemaStatus}
+				if rerr := renderSchema(c, result); rerr != nil {
+					return rerr
+				}
+				return err
+			}
+			printCompileReport(progress, compiled)
+			result.Schema = &publishedSchema{
+				Status: compiled.Status,
+				Type:   compiled.Type,
+				Hash:   compiled.Hash,
+			}
+			if string(compiled.Report) != "null" {
+				result.Schema.Report = compiled.Report
+			}
+			if err := renderSchema(c, result); err != nil {
+				return err
+			}
+			if compiled.Status == schemaRejected {
+				if result.Schema.Report == nil {
+					return fmt.Errorf("%w; the platform gave no compile report", errSchemaRejected)
+				}
+				return fmt.Errorf("%w; see the report above", errSchemaRejected)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVarP(&file, "file", "f", "", "definition file to publish (required)")

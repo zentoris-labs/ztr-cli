@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,7 +87,11 @@ func (c *Client) Do(ctx context.Context, method, path string, body any, ifMatch 
 			"for a publish, the definition with its inlined files is too large)", parseProblem(resp.StatusCode, data))
 	}
 	if resp.StatusCode >= 400 {
-		return parseProblem(resp.StatusCode, data)
+		err := parseProblem(resp.StatusCode, data)
+		if secs, perr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); perr == nil && secs > 0 {
+			err.RetryAfter = time.Duration(secs) * time.Second
+		}
+		return err
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -96,9 +101,22 @@ func (c *Client) Do(ctx context.Context, method, path string, body any, ifMatch 
 	return nil
 }
 
+// Error is a response the platform answered with a 4xx or 5xx status. Its text is the readable
+// rendering of the problem body; Status lets a caller react to one status (a 403 from a missing
+// scope, say) without matching on that text.
+type Error struct {
+	Status int
+	// RetryAfter is the wait the platform asked for in a Retry-After header given in seconds;
+	// zero when it sent none.
+	RetryAfter time.Duration
+	msg        string
+}
+
+func (e *Error) Error() string { return e.msg }
+
 // parseProblem renders an RFC 9457 problem+json body into a readable error, falling back to
 // the raw status and body when the response is not problem-shaped.
-func parseProblem(status int, data []byte) error {
+func parseProblem(status int, data []byte) *Error {
 	var p struct {
 		Type   string `json:"type"`
 		Title  string `json:"title"`
@@ -115,7 +133,7 @@ func parseProblem(status int, data []byte) error {
 		if p.Type != "" {
 			msg += " (" + p.Type + ")"
 		}
-		return fmt.Errorf("api %d: %s", status, msg)
+		return &Error{Status: status, msg: fmt.Sprintf("api %d: %s", status, msg)}
 	}
-	return fmt.Errorf("api %d: %s", status, strings.TrimSpace(string(data)))
+	return &Error{Status: status, msg: fmt.Sprintf("api %d: %s", status, strings.TrimSpace(string(data)))}
 }

@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zentoris-labs/ztr-cli/internal/auth"
 	"github.com/zentoris-labs/ztr-cli/internal/config"
@@ -194,5 +196,36 @@ func TestDoExplainsATooLargeRequest(t *testing.T) {
 	err := c.Do(context.Background(), http.MethodPost, "/x", map[string]string{"a": "b"}, "", nil)
 	if err == nil || !strings.Contains(err.Error(), "413") || !strings.Contains(err.Error(), "larger than the platform accepts") {
 		t.Fatalf("err = %v, want a 413 that says the request is too large", err)
+	}
+}
+
+// An error status is typed, so a caller can react to one status without matching the text.
+func TestDoErrorCarriesStatus(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusRequestEntityTooLarge} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			io.WriteString(w, `{"title":"No"}`)
+		}))
+		c := New(&config.Config{APIBase: srv.URL}, tokenResolver("fake-token"), "test")
+		err := c.Do(context.Background(), http.MethodGet, "/x", nil, "", nil)
+		srv.Close()
+		var apiErr *Error
+		if !errors.As(err, &apiErr) || apiErr.Status != status {
+			t.Errorf("status %d: err = %v, want an *Error carrying the status", status, err)
+		}
+	}
+}
+
+func TestDoErrorCarriesRetryAfter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	c := New(&config.Config{APIBase: srv.URL}, tokenResolver("fake-token"), "test")
+	var apiErr *Error
+	if err := c.Do(context.Background(), http.MethodGet, "/x", nil, "", nil); !errors.As(err, &apiErr) ||
+		apiErr.RetryAfter != 7*time.Second {
+		t.Fatalf("err = %v, want an *Error asking for 7s", err)
 	}
 }
