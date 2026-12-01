@@ -45,10 +45,12 @@ other consumer to copy it, and two copies of migration semantics drift.
    `@` is accepted only as the single separator before the host, because a second `@`, or
    one in the path, query or fragment, is what an unencoded `/`, `?`, `#` or `@` in a
    password produces. Such a URL, or one that does not parse, is rejected with a fixed
-   error. A connection failure returns the driver's message as plain text (not a wrapped
-   driver error, except that a cancelled or expired context is wrapped). That message can
-   echo the user, database and query-parameter names and values the caller chose, never the
-   password.
+   error. A connection the server refuses (a failed password, a database that does not
+   exist) is reported by its SQLSTATE and condition name only, never the server's text,
+   which can echo names and is localized. Any other connection failure (a refused dial, a
+   TLS failure) returns the driver's message as plain text (not a wrapped driver error,
+   except that a cancelled or expired context is wrapped). That message can echo the user,
+   database and query-parameter names and values the caller chose, never the password.
 
 4. **Its tests need a real PostgreSQL - a deliberate exception.** The rest of this repository
    fakes the network with an in-process `httptest` server. Migration behavior (transactions,

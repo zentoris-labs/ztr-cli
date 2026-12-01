@@ -196,8 +196,15 @@ func (r *runner) validate() bool {
 	default:
 		errs = append(errs, RunError{Message: "the approval rule must be all, additive-only or none"})
 	}
-	if len(in.Files) > MaxFiles {
+	total := 0
+	for _, c := range in.Files {
+		total += len(c)
+	}
+	switch {
+	case len(in.Files) > MaxFiles:
 		errs = append(errs, RunError{Message: fmt.Sprintf("the set has %d files; the limit is %d", len(in.Files), MaxFiles)})
+	case total > MaxTotalBytes:
+		errs = append(errs, RunError{Message: fmt.Sprintf("the set's files total %d bytes; the limit is %d", total, MaxTotalBytes)})
 	}
 	bad := 0
 	for name := range in.Files {

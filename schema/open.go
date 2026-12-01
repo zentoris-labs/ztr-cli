@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -34,10 +35,12 @@ var ErrInvalidURL = errors.New("schema: invalid connection URL or PG* setting")
 // would move part of the password into a field an error message prints.
 //
 // No returned error quotes the URL: an empty one yields ErrEmptyURL, and one that is
-// rejected as above or does not parse yields ErrInvalidURL. A connection failure returns
-// the driver's message, which can echo the user, database and query-parameter names and
-// values the caller chose but never the password. When ctx ended, that error wraps
-// ctx.Err().
+// rejected as above or does not parse yields ErrInvalidURL. A connection the server
+// refused (a failed password, a database that does not exist) is reported by its SQLSTATE
+// and condition name only, never the server's text. Any other connection failure (a
+// refused dial, a TLS failure) returns the driver's message, which can echo the user,
+// database and query-parameter names and values the caller chose but never the password.
+// When ctx ended, the error wraps ctx.Err().
 func Open(ctx context.Context, url string) (*sql.DB, error) {
 	url = strings.TrimSpace(url)
 	if url == "" {
@@ -54,9 +57,24 @@ func Open(ctx context.Context, url string) (*sql.DB, error) {
 	db := stdlib.OpenDB(*cfg)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return nil, connectError(ctx.Err(), err.Error())
+		return nil, connectError(ctx.Err(), connectText(err))
 	}
 	return db, nil
+}
+
+// connectText is the text of a failed connection: for an error the server sent, only its
+// SQLSTATE and condition name, because the server's message can echo names and values
+// (and is localized); otherwise the driver's own message.
+func connectText(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		text := "the server refused the connection: SQLSTATE " + pgErr.Code
+		if name := conditionNames[pgErr.Code]; name != "" {
+			text += " (" + name + ")"
+		}
+		return text
+	}
+	return err.Error()
 }
 
 // connectError builds the error Open returns for a failed connection: the driver's text,

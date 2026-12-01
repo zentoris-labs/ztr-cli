@@ -678,6 +678,27 @@ func TestApplyRejectsBadInput(t *testing.T) {
 	}
 }
 
+// TestApplyRefusesASetOverTheTotalLimit: Apply refuses a set over MaxTotalBytes with the
+// same message as the compile, though every file is within MaxFileBytes.
+func TestApplyRefusesASetOverTheTotalLimit(t *testing.T) {
+	set := map[string][]byte{}
+	strs := map[string]string{}
+	body := "SELECT 1;\n" + strings.Repeat("-- padding\n", (MaxFileBytes-16)/11)
+	for i := range MaxTotalBytes/len(body) + 1 {
+		name := fmt.Sprintf("%03d_pad.sql", i)
+		set[name], strs[name] = []byte(body), body
+	}
+	rep := CompileVersioned(VersionedInput{Files: strs})
+	if rep.Accepted || len(rep.Refusals) != 1 {
+		t.Fatalf("compile accepted %v with refusals %+v, want one limits refusal", rep.Accepted, rep.Refusals)
+	}
+	// A nil *sql.DB: the limit must refuse the run before any connection is made.
+	res, err := Apply(context.Background(), nil, ApplyInput{Files: set, Approval: ApproveAll})
+	if res.Verdict != VerdictRefused || err == nil || !strings.Contains(err.Error(), rep.Refusals[0].Message) {
+		t.Fatalf("verdict %q, error %v; want refused with %q", res.Verdict, err, rep.Refusals[0].Message)
+	}
+}
+
 func TestFilterError(t *testing.T) {
 	tests := []struct {
 		name string

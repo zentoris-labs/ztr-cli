@@ -3,6 +3,7 @@ package schema
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	neturl "net/url"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // testDatabaseEnv names the PostgreSQL URL the integration tests run against. It is a
@@ -228,6 +231,67 @@ func TestConnectError(t *testing.T) {
 				t.Fatalf("error does not wrap %v", tt.ctxErr)
 			}
 		})
+	}
+}
+
+// TestOpenServerRefusalCarriesNoServerText: a connection the server refuses is reported
+// by SQLSTATE and condition name; the server's text, which names the user or database,
+// never reaches the error.
+func TestOpenServerRefusalCarriesNoServerText(t *testing.T) {
+	base := testDatabaseURL(t)
+	u, err := neturl.Parse(base)
+	if err != nil {
+		t.Fatalf("parse test URL: %v", err)
+	}
+	wrongPassword := *u
+	wrongPassword.User = neturl.UserPassword(u.User.Username(), "wrong-password-not-real")
+	missingDB := *u
+	missingDB.Path = "/ztr_no_such_database_9f2c"
+	tests := []struct {
+		name string
+		url  string
+		want string
+		// texts the server's message would carry
+		never []string
+	}{
+		{"wrong password", wrongPassword.String(), "SQLSTATE 28P01 (invalid_password)",
+			[]string{"password authentication", "wrong-password-not-real", "FATAL"}},
+		{"missing database", missingDB.String(), "SQLSTATE 3D000 (invalid_catalog_name)",
+			[]string{"does not exist", "ztr_no_such_database_9f2c", "FATAL"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			db, err := Open(ctx, tt.url)
+			if err == nil {
+				_ = db.Close()
+				t.Fatalf("Open succeeded, want %s (the test server must check passwords)", tt.want)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want it to name %s", err, tt.want)
+			}
+			for _, s := range tt.never {
+				if strings.Contains(err.Error(), s) {
+					t.Fatalf("error = %v, carries %q", err, s)
+				}
+			}
+		})
+	}
+}
+
+func TestConnectText(t *testing.T) {
+	server := fmt.Errorf("failed to connect: %w", &pgconn.PgError{Severity: "FATAL", Code: "28P01", Message: `password authentication failed for user "app"`})
+	if got, want := connectText(server), "the server refused the connection: SQLSTATE 28P01 (invalid_password)"; got != want {
+		t.Errorf("server error text = %q, want %q", got, want)
+	}
+	unknown := &pgconn.PgError{Code: "ZZ999", Message: "x"}
+	if got, want := connectText(unknown), "the server refused the connection: SQLSTATE ZZ999"; got != want {
+		t.Errorf("unknown code text = %q, want %q", got, want)
+	}
+	dial := errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
+	if got := connectText(dial); got != dial.Error() {
+		t.Errorf("dial error text = %q, want the driver's own", got)
 	}
 }
 

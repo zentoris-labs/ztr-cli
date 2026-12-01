@@ -39,7 +39,7 @@ internal/
   auth/            credential sources (token, login, client-credentials, federation),
                    PKCE + loopback, RFC 8628 device flow, keychain/file storage
   catalog/         parsing a committed service definition: shape and container images
-  commands/        cobra command tree (auth, service, version)
+  commands/        cobra command tree (auth, schema, service, version)
   config/          settings resolution (defaults < env < flags)
 schema/            EXPORTED library: PostgreSQL connection (Open); versioned SQL migration
                    files - splitter, txmode directive, checks and the JSON compile entry
@@ -71,9 +71,9 @@ schema/            EXPORTED library: PostgreSQL connection (Open); versioned SQL
   (e.g. a tunable retry interval) rather than reaching for globals in tests.
 - **Tests ship with the change.** Table-driven where it fits; a bug fix gets a regression
   test that fails before the fix. Network is faked with an in-process `httptest` server -
-  tests never reach a real endpoint. **One exception:** tests of the `schema` package that
-  need a database run against a real PostgreSQL named by `ZENTORIS_TEST_DATABASE_URL` and
-  SKIP when it is unset (CI sets it to a `postgres` service container); a set but unreachable
+  tests never reach a real endpoint. **One exception:** tests that need a database (those of
+  the `schema` package and of the `schema` command) run against a real PostgreSQL named by
+  `ZENTORIS_TEST_DATABASE_URL` and SKIP when it is unset (CI sets it to a `postgres` service container); a set but unreachable
   URL fails the test, and so does an unset one when `CI=true`. That variable is test-only,
   not a CLI setting.
 

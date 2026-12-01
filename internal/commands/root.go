@@ -73,6 +73,7 @@ func NewRootCmd() *cobra.Command {
 	root.AddCommand(
 		newAuthCmd(d),
 		newServiceCmd(d),
+		newSchemaCmd(),
 		newVersionCmd(),
 	)
 	return root
