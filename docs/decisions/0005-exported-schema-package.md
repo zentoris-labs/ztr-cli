@@ -73,8 +73,13 @@ other consumer to copy it, and two copies of migration semantics drift.
 - Running the full test suite locally needs a PostgreSQL to cover `schema`, for example
   `docker run --rm -e POSTGRES_PASSWORD=<any> -p 5432:5432 postgres:17` with
   `ZENTORIS_TEST_DATABASE_URL=postgres://postgres:<any>@localhost:5432/postgres?sslmode=disable`.
-- The package opens a connection, checks migration files and applies them (Apply), all
-  under the promise above. Apply holds its advisory lock on one connection of the handle
+- The package opens a connection, checks migration files, applies them (Apply) and
+  computes the canonical catalog hash of a database's namespaces (HashCatalog), all
+  under the promise above. The hash names an object owner that is the database owner as
+  "database owner", but names the role that default privileges apply to by its name. No
+  declared schema can set default privileges yet; before one can, that role is
+  normalised the same way, so a schema loaded by the database owner keeps hashing alike
+  in every database it owns. Apply holds its advisory lock on one connection of the handle
   and runs migrations on sessions it opens itself with the same connection settings, so
   one open connection is enough and the handle's pool limit does not bound a run's
   connections; hooks of a handle not built by Open (such as a per-connection password

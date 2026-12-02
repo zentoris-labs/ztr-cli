@@ -43,8 +43,11 @@ internal/
   config/          settings resolution (defaults < env < flags)
 schema/            EXPORTED library: PostgreSQL connection (Open); versioned SQL migration
                    files - splitter, txmode directive, checks and the JSON compile entry
-                   (Compile); applying them with a ledger in the target database (Apply)
+                   (Compile); applying them with a ledger in the target database (Apply);
+                   the canonical catalog hash of a database's namespaces (HashCatalog)
                    (the module's only public Go API; pre-1.0 promise in docs/decisions/0005)
+scripts/           CI checks also run locally (check-forbidden-modules.sh: go.mod, the module
+                   graph and the built binary list no schema diff engine and no pgx v4)
 ```
 
 ## Conventions

@@ -8,8 +8,9 @@
 //
 // Database access goes through database/sql with the pgx driver
 // (github.com/jackc/pgx/v5/stdlib), so callers hold a plain *sql.DB. Open opens and checks
-// a connection and Apply applies a versioned file set to it; everything else in this
-// package is pure and touches neither a database nor the network.
+// a connection, Apply applies a versioned file set to it and HashCatalog computes the
+// canonical catalog hash of its namespaces; everything else in this package is pure and
+// touches neither a database nor the network.
 //
 // # Migration files
 //
@@ -248,6 +249,23 @@
 // verdict refused (while the run plans) or failed (in a later unit), so match it by
 // errors.Is(err, ErrOtherServer) on the error Apply returns or on an entry of
 // Result.Errors, or by the code - never by the verdict or the message text.
+//
+// # The canonical catalog hash
+//
+// HashCatalog reads the system catalogs of the namespaces a declarative schema owns
+// (["public"] unless told otherwise; never zentoris) and returns a CatalogHash: a SHA-256
+// digest of their canonical rows, the CatalogHashAlgorithm that produced it and the
+// server's PostgreSQL major (14 to 17). Two databases holding the same schema hash equal
+// however their objects were created: the hash ignores OIDs, catalog order, column order,
+// data and the session's settings and locale, and names the database's owner, not its
+// name, wherever it owns an object. Any other owner, and the identity of every object an
+// extension holds in the namespaces, counts, so neither can hide a change. It is computed
+// by any role that can connect, needs no superuser, and is compared only between
+// databases of the same PostgreSQL major. A namespace that does not exist hashes as an
+// empty one. Reads repeat until two agree, so concurrent DDL yields the hash of one
+// state, not a mixture. A kind of object no database has yet adds nothing to the digest,
+// so the covered kinds can grow without moving a stored hash; any other change to the
+// algorithm raises its version.
 //
 // Open reports a failed connection as a *ConnectError; match it with errors.As and read
 // its SQLState and Condition rather than its text, which for a failure other than a

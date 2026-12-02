@@ -153,6 +153,9 @@ func TestApplyRetriesASessionTheServerRefuses(t *testing.T) {
 // A database-level transaction_timeout does not cut a migration's transaction short.
 func TestApplyTransactionTimeoutDoesNotEndTheFile(t *testing.T) {
 	d := newTestDB(t)
+	if v := d.strings(`SELECT current_setting('server_version_num')`)[0]; v < "170000" {
+		t.Skipf("transaction_timeout exists from PostgreSQL 17 on; the server is %s", v)
+	}
 	d.exec(`ALTER DATABASE ` + d.strings(`SELECT current_database()`)[0] + ` SET transaction_timeout = '500ms'`)
 	d.db.SetMaxIdleConns(0)
 	r := d.apply(ApplyInput{Files: files("001_t.sql", createT+"\nSELECT pg_sleep(1.2);", "002_n.sql", noTx+"INSERT INTO t SELECT 1, 'a', 'b' FROM pg_sleep(1.2);\nVACUUM t;")})
@@ -161,7 +164,8 @@ func TestApplyTransactionTimeoutDoesNotEndTheFile(t *testing.T) {
 
 // A login role whose settings switch it to the owner role, without inheriting that
 // role's privileges, creates and writes the ledger as the owner role - also after a file
-// switched to yet another role.
+// switched to yet another role. The login role is NOINHERIT, so a plain GRANT (the form
+// every supported server accepts) gives it SET without inheriting.
 func TestApplyLedgerIsWrittenAsTheRoleTheSessionStartsAs(t *testing.T) {
 	d := newTestDB(t)
 	name := d.strings(`SELECT current_database()`)[0]
@@ -169,8 +173,8 @@ func TestApplyLedgerIsWrittenAsTheRoleTheSessionStartsAs(t *testing.T) {
 	other := d.role()
 	login := d.loginRole("NOINHERIT")
 	for _, s := range []string{
-		`GRANT ` + owner + ` TO ` + login + ` WITH INHERIT FALSE, SET TRUE`,
-		`GRANT ` + other + ` TO ` + login + ` WITH INHERIT FALSE, SET TRUE`,
+		`GRANT ` + owner + ` TO ` + login,
+		`GRANT ` + other + ` TO ` + login,
 		`ALTER ROLE ` + login + ` IN DATABASE ` + name + ` SET role = ` + owner,
 		`ALTER DATABASE ` + name + ` OWNER TO ` + owner,
 		`ALTER SCHEMA public OWNER TO ` + owner,
