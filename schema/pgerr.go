@@ -51,6 +51,9 @@ type RunError struct {
 	// Code is a stable name for an error a caller may act on; empty for any other.
 	// Today the only one is CodeOtherServer.
 	Code string `json:"code,omitempty"`
+	// Fix is a statement that removes the cause of a refusal, when there is one: for a
+	// global default privilege, the ALTER DEFAULT PRIVILEGES to run as its role.
+	Fix string `json:"fix,omitempty"`
 }
 
 // Is reports whether e is the error target names: ErrOtherServer matches an error whose

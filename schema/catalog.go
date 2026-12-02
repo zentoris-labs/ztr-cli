@@ -43,8 +43,8 @@ var catalogReadHook func(category string)
 var ErrInvalidNamespace = errors.New("schema: invalid namespace")
 
 // ErrUnsupportedServer is returned by HashCatalog when the server's major version is
-// outside the supported range, PostgreSQL 14 to 17.
-var ErrUnsupportedServer = errors.New("schema: the catalog hash supports PostgreSQL 14 to 17")
+// outside the supported range, minCatalogMajor to maxCatalogMajor.
+var ErrUnsupportedServer = fmt.Errorf("schema: the catalog hash supports PostgreSQL %d to %d", minCatalogMajor, maxCatalogMajor)
 
 // ErrCatalogUnstable is returned by HashCatalog when the catalog kept changing while it
 // was read: no two reads in a row agreed within the bounded number of attempts.
@@ -125,44 +125,67 @@ type TxBeginner interface {
 // so the covered kinds can grow without moving the hash of a database that holds none of
 // the new kind.
 func HashCatalog(ctx context.Context, db TxBeginner, namespaces []string) (CatalogHash, error) {
-	ns, err := ownedNamespaces(namespaces)
-	if err != nil {
-		return CatalogHash{}, err
-	}
-	var lastErr error
-	var prev *CatalogHash
-	for range catalogReadAttempts {
-		h, err := hashCatalogOnce(ctx, db, ns)
-		if err != nil {
-			if errors.Is(err, ErrUnsupportedServer) || ctx.Err() != nil {
-				return CatalogHash{}, err
-			}
-			lastErr, prev = err, nil
-			continue
-		}
-		if prev != nil && *prev == h {
-			return h, nil
-		}
-		lastErr, prev = nil, &h
-	}
-	if lastErr != nil {
-		return CatalogHash{}, lastErr
-	}
-	return CatalogHash{}, ErrCatalogUnstable
-}
-
-// hashCatalogOnce reads and hashes the catalog in one read-only transaction.
-func hashCatalogOnce(ctx context.Context, db TxBeginner, ns []string) (CatalogHash, error) {
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-	if err != nil {
-		return CatalogHash{}, fmt.Errorf("schema: catalog hash: begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	cat, err := readCatalog(ctx, tx, ns)
+	cat, err := readStableCatalog(ctx, db, namespaces)
 	if err != nil {
 		return CatalogHash{}, err
 	}
 	return cat.hash(), nil
+}
+
+// StoredCatalog is the canonical rows of a catalog, the input of its hash: per category,
+// its rows, each field a string or null (JSON null). It is the shape the ledger stores
+// in zentoris.schema_catalog, and it can be JSON-encoded as it is. Together with the
+// hash's ServerMajor it hashes to the same CatalogHash.
+type StoredCatalog map[string][][]*string
+
+// ReadCatalog reads the canonical rows of the namespaces, as HashCatalog does, and
+// returns them with their hash. The rows hold definitions as the server renders them
+// (view queries, function bodies, comments); they are the schema, not data.
+func ReadCatalog(ctx context.Context, db TxBeginner, namespaces []string) (CatalogHash, StoredCatalog, error) {
+	cat, err := readStableCatalog(ctx, db, namespaces)
+	if err != nil {
+		return CatalogHash{}, nil, err
+	}
+	return cat.hash(), cat.stored(), nil
+}
+
+// readStableCatalog reads the catalog in read-only transactions until two reads in a
+// row hash alike.
+func readStableCatalog(ctx context.Context, db TxBeginner, namespaces []string) (*catalog, error) {
+	ns, err := ownedNamespaces(namespaces)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	var prev *catalog
+	for range catalogReadAttempts {
+		cat, err := readCatalogOnce(ctx, db, ns)
+		if err != nil {
+			if errors.Is(err, ErrUnsupportedServer) || ctx.Err() != nil {
+				return nil, err
+			}
+			lastErr, prev = err, nil
+			continue
+		}
+		if prev != nil && prev.hash() == cat.hash() {
+			return cat, nil
+		}
+		lastErr, prev = nil, cat
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ErrCatalogUnstable
+}
+
+// readCatalogOnce reads the catalog in one read-only transaction.
+func readCatalogOnce(ctx context.Context, db TxBeginner, ns []string) (*catalog, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("schema: catalog hash: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	return readCatalog(ctx, sqlCatalogQuery(tx), ns)
 }
 
 // ownedNamespaces validates namespaces and returns them sorted and without duplicates,
@@ -199,10 +222,42 @@ type catalog struct {
 	rows  map[string][]catalogRow
 }
 
-// queryer is what readCatalog needs; a *sql.Tx in practice.
-type queryer interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+// catalogQuery runs one catalog query and returns its rows as text, an invalid field
+// for NULL. namespaces, when not nil, is the query's only parameter, $1 (a text[]).
+type catalogQuery func(ctx context.Context, q string, namespaces []string) ([]catalogRow, error)
+
+// sqlCatalogQuery reads through tx, a *sql.Tx in practice.
+func sqlCatalogQuery(tx interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}) catalogQuery {
+	return func(ctx context.Context, q string, namespaces []string) ([]catalogRow, error) {
+		var args []any
+		if namespaces != nil {
+			args = append(args, namespaces)
+		}
+		rows, err := tx.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		cols, err := rows.Columns()
+		if err != nil {
+			return nil, err
+		}
+		var out []catalogRow
+		for rows.Next() {
+			row := make(catalogRow, len(cols))
+			dest := make([]any, len(cols))
+			for i := range row {
+				dest[i] = &row[i]
+			}
+			if err := rows.Scan(dest...); err != nil {
+				return nil, err
+			}
+			out = append(out, row)
+		}
+		return out, rows.Err()
+	}
 }
 
 // catalogSettings fixes every setting that changes how the server renders a name,
@@ -221,76 +276,44 @@ const catalogSettings = `SELECT
 	set_config('lc_monetary', 'C', true),
 	set_config('lc_numeric', 'C', true)`
 
-// readCatalog reads the canonical rows of namespaces (already validated) inside tx,
-// whose settings it changes for the rest of the transaction.
-func readCatalog(ctx context.Context, tx queryer, namespaces []string) (*catalog, error) {
-	var version int
-	rows, err := tx.QueryContext(ctx, `SELECT current_setting('server_version_num')::int`)
+// readCatalog reads the canonical rows of namespaces (already validated) inside the
+// transaction q runs in, whose settings it changes for the rest of that transaction.
+func readCatalog(ctx context.Context, q catalogQuery, namespaces []string) (*catalog, error) {
+	rows, err := q(ctx, `SELECT pg_catalog.current_setting('server_version_num')`, nil)
 	if err != nil {
 		return nil, fmt.Errorf("schema: catalog hash: read the server version: %w", err)
 	}
-	if rows.Next() {
-		err = rows.Scan(&version)
+	version := 0
+	if len(rows) == 1 && len(rows[0]) == 1 {
+		version, err = strconv.Atoi(rows[0][0].String)
 	}
-	if cerr := rows.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	if err != nil {
-		return nil, fmt.Errorf("schema: catalog hash: read the server version: %w", err)
+	if err != nil || version == 0 {
+		return nil, fmt.Errorf("schema: catalog hash: read the server version: unreadable")
 	}
 	major := version / 10000
 	if major < minCatalogMajor || major > maxCatalogMajor {
 		return nil, fmt.Errorf("%w: the server is version %d", ErrUnsupportedServer, version)
 	}
-	if _, err := tx.ExecContext(ctx, catalogSettings); err != nil {
+	if _, err := q(ctx, catalogSettings, nil); err != nil {
 		return nil, fmt.Errorf("schema: catalog hash: fix the session settings: %w", err)
 	}
 	cat := &catalog{major: major, rows: map[string][]catalogRow{}}
-	for _, q := range catalogQueries {
-		if major < q.minMajor {
+	for _, cq := range catalogQueries {
+		if major < cq.minMajor {
 			continue
 		}
-		got, err := queryRows(ctx, tx, catalogCTEs+q.query, namespaces)
+		got, err := q(ctx, catalogCTEs+cq.query, namespaces)
 		if err != nil {
-			return nil, fmt.Errorf("schema: catalog hash: read %s: %w", q.category, err)
+			return nil, fmt.Errorf("schema: catalog hash: read %s: %w", cq.category, err)
 		}
 		if len(got) > 0 {
-			cat.rows[q.category] = got
+			cat.rows[cq.category] = got
 		}
 		if catalogReadHook != nil {
-			catalogReadHook(q.category)
+			catalogReadHook(cq.category)
 		}
 	}
 	return cat, nil
-}
-
-// queryRows runs q with the namespaces as $1 and returns every row as text.
-func queryRows(ctx context.Context, tx queryer, q string, namespaces []string) ([]catalogRow, error) {
-	rows, err := tx.QueryContext(ctx, q, namespaces)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	var out []catalogRow
-	for rows.Next() {
-		row := make(catalogRow, len(cols))
-		dest := make([]any, len(cols))
-		for i := range row {
-			dest[i] = &row[i]
-		}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
 }
 
 // catalogHashTag starts every digest's input. It names the algorithm version, so the same

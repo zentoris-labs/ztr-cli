@@ -18,9 +18,12 @@ const (
 	VerdictUpToDate = "up-to-date"
 	// VerdictNeedsApproval: a pending step is not approved; nothing was applied.
 	VerdictNeedsApproval = "needs-approval"
-	// VerdictRefused: the run did not start applying - the input, the files or the
-	// database's state do not allow it (a checksum drift, a non-empty database with no
-	// ledger and nothing to adopt, a refused file). Nothing was applied.
+	// VerdictRefused: the input, the files or the database's state do not allow the run
+	// (a checksum drift, a non-empty database with no ledger and nothing to adopt, a
+	// refused file); running it again refuses the same way until that changes. Nothing
+	// was applied, except by a declarative run that applied steps before it refused one:
+	// those stay applied (Result.Steps), and a refused step that runs statement by
+	// statement stays partly applied as the error says.
 	VerdictRefused = "refused"
 	// VerdictFailed: a statement or the connection failed. Steps finished before the
 	// failure stay applied; a transactional step that failed left nothing.
@@ -97,6 +100,8 @@ type applyHooks struct {
 	// unitServer rewrites the server identity a unit's session reports, so a test can
 	// make a unit's session look like it reached another server than the lock's.
 	unitServer func(id string) string
+	// afterPlan runs after a declarative run's planning unit, before it writes anything.
+	afterPlan func()
 }
 
 // Run defaults: a short lock_timeout, a bounded number of attempts and a capped
@@ -131,6 +136,11 @@ type Result struct {
 	InitialReplay bool `json:"initialReplay"`
 	// Adopted reports what an empty ledger took over, when it took over anything.
 	Adopted *AdoptionResult `json:"adopted,omitempty"`
+	// Lineage reports where a declarative run found the database (ApplyDeclarative only).
+	Lineage *LineageResult `json:"lineage,omitempty"`
+	// Drift is the difference between the database and a schema a declarative run
+	// knows (DriftResult.Baseline), when it refused the schema it found.
+	Drift *DriftResult `json:"drift,omitempty"`
 	// Steps are the steps this run applied, in order.
 	Steps []StepResult `json:"steps"`
 	// Pending are the pending steps this run did not apply (all of them for
@@ -146,8 +156,10 @@ type Result struct {
 
 // AdoptionResult reports an adoption.
 type AdoptionResult struct {
-	// Tool is "dbup" or "baseline".
+	// Tool is "dbup", "baseline" or, for a declarative schema, "hash".
 	Tool string `json:"tool"`
+	// Version is the version whose hash the database matched (hash only).
+	Version string `json:"version,omitempty"`
 	// Table is the adopted journal table (dbup only).
 	Table string `json:"table,omitempty"`
 	// Baseline is the baseline file (baseline only).
@@ -185,6 +197,7 @@ const (
 	noteJournalExtra    = "journal-file-not-in-set"
 	noteJournalBadNames = "journal-name-invalid"
 	noteInvalidIndex    = "invalid-index-remains"
+	noteSchemaAhead     = "schema-ahead"
 )
 
 var (

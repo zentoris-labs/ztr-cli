@@ -86,7 +86,7 @@ func Apply(ctx context.Context, db *sql.DB, in ApplyInput) (Result, error) {
 	r := &runner{in: in, res: Result{
 		Format: ResultFormat, Steps: []StepResult{}, Pending: []PendingStep{},
 		Notes: []Finding{}, Errors: []RunError{},
-	}, expect: map[string]bool{}}
+	}, expect: map[string]bool{}, kind: kindVersioned}
 	r.settings()
 	r.run(ctx, db)
 	r.res.DurationMs = time.Since(start).Milliseconds()
@@ -126,6 +126,17 @@ type runner struct {
 	// expect holds the ledger rows this run knows exist; every ledger write checks
 	// that they still do.
 	expect map[string]bool
+	// kind is the ledger kind of the steps the run applies; empty means kindVersioned.
+	kind string
+	// afterStep, when set, runs in the transaction that records a step as applied,
+	// after the ledger write and before the COMMIT; an error rolls that transaction back.
+	afterStep func(ctx context.Context, m Migration) error
+	// afterProgress, when set, runs in each transaction that records how far a txmode
+	// none file got (done statements, 0 when it starts), before the COMMIT; an error rolls
+	// that transaction back.
+	afterProgress func(ctx context.Context, m Migration, done int) error
+	// decl is set for a declarative run (ApplyDeclarative).
+	decl *declarative
 	// retries counts lock-timeout retries of the current step.
 	retries int
 	// file and stmt name what is running, for NOTICE lines.
@@ -251,7 +262,7 @@ func splitTable(s string) (string, string, bool) {
 // of work. The lock connection is discarded afterwards, so the lock never outlives the
 // run.
 func (r *runner) run(ctx context.Context, db *sql.DB) {
-	if !r.validate() {
+	if r.decl != nil && !r.validateDeclarative() || r.decl == nil && !r.validate() {
 		return
 	}
 	conn, err := db.Conn(ctx)
@@ -272,7 +283,11 @@ func (r *runner) run(ctx context.Context, db *sql.DB) {
 		}
 		if r.prepareLockSession(ctx) && r.acquireLock(ctx) && r.recordServer(ctx) {
 			stop := r.keepAlive()
-			r.session(ctx)
+			if r.decl != nil {
+				r.declarativeSession(ctx)
+			} else {
+				r.session(ctx)
+			}
 			stop()
 			r.releaseLock()
 		}
@@ -494,6 +509,12 @@ func (r *runner) session(ctx context.Context) {
 	if !ok {
 		return
 	}
+	for _, row := range led.rows {
+		if isDeclarativeKind(row.kind) {
+			r.refuse(RunError{Message: "the ledger was written by a declarative schema; a versioned file set cannot take this database over"})
+			return
+		}
+	}
 	// A stored marker counts only once the replay recorded a file: a first replay that
 	// failed before that leaves a database that may since have been filled by hand.
 	initialReplay := empty || (led.initialReplay && len(led.rows) > 0)
@@ -549,8 +570,7 @@ func (r *runner) session(ctx context.Context) {
 			}
 		}
 		pending = append(pending, p)
-		approved := initialReplay || r.in.Approval == ApproveAll || approvedSet[name] ||
-			(r.in.Approval == ApproveAdditiveOnly && !rep.Destructive)
+		approved := initialReplay || r.approves(approvedSet, name, rep.Destructive)
 		r.res.Pending = append(r.res.Pending, PendingStep{Name: name, Destructive: rep.Destructive, Approved: approved})
 	}
 	if len(refusals) > 0 {
@@ -622,6 +642,12 @@ func (r *runner) session(ctx context.Context) {
 	r.res.Verdict = VerdictApplied
 }
 
+// approves reports whether the run's approval rule, or the list of approved steps
+// (approvedSet), approves the step name.
+func (r *runner) approves(approvedSet map[string]bool, name string, destructive bool) bool {
+	return r.in.Approval == ApproveAll || approvedSet[name] || (r.in.Approval == ApproveAdditiveOnly && !destructive)
+}
+
 // unit runs fn in a new session, so every unit starts from the same state whether the
 // run before it was interrupted or not, and closes the session afterwards. The session
 // must reach the server that holds the run's lock. Every session gets the run's
@@ -662,6 +688,12 @@ func (r *runner) unit(ctx context.Context, control bool, fn func() error) error 
 	r.ledgerRole = rows[0][0]
 	if control {
 		if err := r.exec(ctx, `SELECT pg_catalog.set_config('search_path', 'pg_catalog', false)`); err != nil {
+			return err
+		}
+	} else if r.decl != nil {
+		// A declarative step creates functions in the order its generator chose, so a
+		// body may name an object a later statement creates, as pg_dump's output may.
+		if err := r.exec(ctx, `SELECT pg_catalog.set_config('check_function_bodies', 'off', false)`); err != nil {
 			return err
 		}
 	}
@@ -824,9 +856,14 @@ func (r *runner) applyTransactional(ctx context.Context, m Migration, clearMarke
 				return k + 1, err
 			}
 		}
-		if err := r.ledgerWrite(ctx, m.Name, insertApplied, m.Name, m.Checksum, kindVersioned,
+		if err := r.ledgerWrite(ctx, m.Name, insertApplied, m.Name, m.Checksum, cmp.Or(r.kind, kindVersioned),
 			fmt.Sprint(len(m.Statements)), statementsDigest(m.Statements), r.in.RunID); err != nil {
 			return 0, err
+		}
+		if r.afterStep != nil {
+			if err := r.afterStep(ctx, m); err != nil {
+				return 0, err
+			}
 		}
 		if clearMarker {
 			if err := r.clearMarker(ctx); err != nil {
@@ -867,7 +904,10 @@ func (r *runner) applyStepwise(ctx context.Context, p pendingStep, clearMarker b
 			if err := r.guard(ctx, m.Name, "", 0); err != nil {
 				return err
 			}
-			return r.ledgerWrite(ctx, m.Name, insertRunning, m.Name, m.Checksum, kindVersioned, statementsDigest(nil), r.in.RunID)
+			if err := r.ledgerWrite(ctx, m.Name, insertRunning, m.Name, m.Checksum, cmp.Or(r.kind, kindVersioned), statementsDigest(nil), r.in.RunID); err != nil {
+				return err
+			}
+			return r.progress(ctx, m, 0)
 		}); err != nil {
 			return err
 		}
@@ -909,6 +949,9 @@ func (r *runner) applyStepwise(ctx context.Context, p pendingStep, clearMarker b
 			if err := r.ledgerWrite(ctx, m.Name, setDone, m.Name, fmt.Sprint(end), statementsDigest(stmts[:end]), r.in.RunID); err != nil {
 				return 0, err
 			}
+			if err := r.progress(ctx, m, end); err != nil {
+				return 0, err
+			}
 			if err := r.commit(ctx); err != nil {
 				return 0, err
 			}
@@ -925,11 +968,24 @@ func (r *runner) applyStepwise(ctx context.Context, p pendingStep, clearMarker b
 		if err := r.ledgerWrite(ctx, m.Name, setApplied, m.Name, r.in.RunID); err != nil {
 			return err
 		}
+		if r.afterStep != nil {
+			if err := r.afterStep(ctx, m); err != nil {
+				return err
+			}
+		}
 		if clearMarker {
 			return r.clearMarker(ctx)
 		}
 		return nil
 	})
+}
+
+// progress calls afterProgress, when set.
+func (r *runner) progress(ctx context.Context, m Migration, done int) error {
+	if r.afterProgress == nil {
+		return nil
+	}
+	return r.afterProgress(ctx, m, done)
 }
 
 // cleanup drops what statement k of file left, with a retry budget of its own, apart
@@ -1017,7 +1073,10 @@ func (r *runner) runAlone(ctx context.Context, m Migration, k int, lo **leftover
 				if err := r.guard(ctx, m.Name, statusRunning, k); err != nil {
 					return err
 				}
-				return r.ledgerWrite(ctx, m.Name, setDone, m.Name, fmt.Sprint(k+1), statementsDigest(m.Statements[:k+1]), r.in.RunID)
+				if err := r.ledgerWrite(ctx, m.Name, setDone, m.Name, fmt.Sprint(k+1), statementsDigest(m.Statements[:k+1]), r.in.RunID); err != nil {
+					return err
+				}
+				return r.progress(ctx, m, k+1)
 			}); err != nil || invalid != "" {
 				return err
 			}
@@ -1086,10 +1145,12 @@ func (r *runner) unitDone(ctx context.Context, file string, done int) error {
 
 // retry runs one unit in a new session after checking the lock. A lock timeout
 // (SQLSTATE 55P03) is retried with backoff up to maxAttempts; any other error, or the
-// last timeout, fails the run. unit returns the 1-based statement it failed on, or 0.
+// last timeout, fails the run; a hashMismatch is returned for the caller to report.
+// unit returns the 1-based statement it failed on, or 0.
 func (r *runner) retry(ctx context.Context, file string, control bool, unit func() (int, error)) error {
 	stmt, err := r.attempts(ctx, file, control, unit)
-	if err != nil {
+	var mismatch *hashMismatch
+	if err != nil && !errors.As(err, &mismatch) {
 		r.fail(filterError(err, file, stmt))
 	}
 	return err

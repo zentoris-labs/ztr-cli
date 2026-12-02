@@ -89,3 +89,14 @@ other consumer to copy it, and two copies of migration semantics drift.
   integration tests create a throwaway database, and sometimes a role, per test, and one
   makes a table a member of an installed extension, so the test role must be a superuser
   (the `postgres` superuser of the container above is one).
+- The package also applies a declarative schema (ApplyDeclarative, with DeclarativeInput,
+  DeclarativeVersion and LineageResult) and reads a namespace set's canonical rows
+  (ReadCatalog, returning a StoredCatalog), under the same promise. Result gains
+  `lineage` and `drift` (DriftResult, DriftChange), and RunError gains `fix`; these fields
+  are omitted when empty, so a result of Apply reads as before and ResultFormat stays 1.
+  For a declarative run, an empty database is one whose owned namespaces hold no object
+  and whose ledger is empty - the scope the catalog hash reads; objects in other
+  namespaces do not stop the create script. The ledger's copy of the recorded schema
+  (zentoris.schema_catalog) is writable by the role the runs use, so what a result shows
+  from it is bounded (categories the hash reads only, a capped count, object name length
+  and total size) rather than trusted.

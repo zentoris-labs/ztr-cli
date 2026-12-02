@@ -8,9 +8,10 @@
 //
 // Database access goes through database/sql with the pgx driver
 // (github.com/jackc/pgx/v5/stdlib), so callers hold a plain *sql.DB. Open opens and checks
-// a connection, Apply applies a versioned file set to it and HashCatalog computes the
-// canonical catalog hash of its namespaces; everything else in this package is pure and
-// touches neither a database nor the network.
+// a connection, Apply applies a versioned file set to it, ApplyDeclarative brings it to a
+// version of a declarative schema by stored steps, and HashCatalog computes the canonical
+// catalog hash of its namespaces; everything else in this package is pure and touches
+// neither a database nor the network.
 //
 // # Migration files
 //
@@ -266,6 +267,49 @@
 // state, not a mixture. A kind of object no database has yet adds nothing to the digest,
 // so the covered kinds can grow without moving a stored hash; any other change to the
 // algorithm raises its version.
+//
+// # Declarative schemas
+//
+// ApplyDeclarative applies a declarative schema from what was stored when its versions
+// were published - per version its catalog hash, its parent and the step from the
+// parent, plus the target's create script - and never compares schemas itself. It runs
+// with Apply's lock, sessions, ledger, retries, approval rule and error filtering, and
+// decides from the database's catalog hash: at the target nothing runs; at an ancestor
+// the later steps run in order; at a descendant nothing runs and the result notes that
+// the schema is ahead; at a version of another line the run is refused naming where
+// the lines fork; at no version the run is refused as drift. An empty ledger adopts a
+// database at the target or an ancestor by its hash and refuses any other; an empty
+// database runs the create script. Empty means what the hash reads: the owned
+// namespaces hold no relation, routine or type (an extension's members aside), no owned
+// namespace other than public exists, and the ledger is empty; objects in other
+// namespaces do not count. Before each step the run checks that the database is still at
+// the step's parent. A step is recorded only when the schema then has its version's
+// hash, and the ledger keeps that hash and the rows it was computed from in
+// zentoris.schema_catalog; a drifted database is reported (Result.Drift) as the objects
+// whose rows differ from those, by category, never with a definition or comment text,
+// and bounded in count and size whatever the stored rows hold. ReadCatalog returns the
+// same rows (StoredCatalog); given the target's as DeclarativeInput.TargetCatalog, a
+// refused first adoption shows the difference from them. A step that cannot run in one
+// transaction runs statement by statement, records the schema each part left, and
+// resumes by position only on that schema; a change made meanwhile refuses the run with
+// the difference. A step whose statements all ran without producing its version's hash
+// is refused, not failed: a transactional one is rolled back, any other stays partly
+// applied, recorded as such, and every later run refuses it the same way until the owned
+// namespaces have the version's schema (the step is then recorded) or its parent's again
+// (the step then runs from its start). A global default privilege of the role the run's
+// sessions start as refuses the run before anything else, each refusal carrying the
+// statement that removes it (RunError.Fix). The Result adds "lineage" (where the
+// database was found) and, for drift, "drift":
+//
+//	"lineage": {"live": {"algorithm": 1, "serverMajor": 17, "digest": "sha256:<hex>"},
+//	            "match": "target | ancestor | descendant | diverged | none | empty | resuming",
+//	            "version": "<ref>", "forkPoint": "<ref>"},
+//	"drift": {"baseline": "<ref>", "step": "<ref>", "statementsDone": 1,
+//	          "changes": [{"change": "added", "category": "table", "object": "public.extra"}],
+//	          "omitted": 0}
+//
+// Steps are named by their version's ref and the create script "create:<ref>". The
+// ledger of a database is either versioned or declarative: each run refuses the other's.
 //
 // Open reports a failed connection as a *ConnectError; match it with errors.As and read
 // its SQLState and Condition rather than its text, which for a failure other than a

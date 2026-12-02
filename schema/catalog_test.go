@@ -277,7 +277,7 @@ func readTestCatalog(t *testing.T, db TxBeginner, ns []string) (*catalog, Catalo
 		t.Fatalf("BeginTx: %v", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	cat, err := readCatalog(context.Background(), tx, norm)
+	cat, err := readCatalog(context.Background(), sqlCatalogQuery(tx), norm)
 	if err != nil {
 		t.Fatalf("readCatalog: %v", err)
 	}
@@ -348,7 +348,7 @@ func (e *catalogEnv) hashAfter(t *testing.T, super *sql.DB, sql string, asSuper 
 	}
 	mustExec(t, tx, "SET LOCAL ROLE "+e.app)
 	ns, _ := ownedNamespaces(corpusNamespaces)
-	cat, err := readCatalog(ctx, tx, ns)
+	cat, err := readCatalog(ctx, sqlCatalogQuery(tx), ns)
 	if err != nil {
 		t.Fatalf("readCatalog: %v", err)
 	}
