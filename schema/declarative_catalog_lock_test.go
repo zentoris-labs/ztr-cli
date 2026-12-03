@@ -51,7 +51,9 @@ func (d *testDB) interruptIndex(t *testing.T, in DeclarativeInput) {
 		}
 		release := d.holdLock("public.extra")
 		d.releaseWhenWaiting("CREATE INDEX CONCURRENTLY", 0, func() {
-			_, _ = d.db.Exec(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE starts_with(query, 'CREATE INDEX CONCURRENTLY')`)
+			// Only this database's backend waiting in the step's index statement.
+			_, _ = d.db.Exec(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database()
+AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' AND query = $1`, viewV2[1])
 			release()
 		})
 	}
