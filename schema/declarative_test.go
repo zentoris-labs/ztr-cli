@@ -79,10 +79,10 @@ func fixture(t *testing.T) declFixture {
 
 func (f declFixture) versions() []DeclarativeVersion {
 	return []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: declV1},
-		{Ref: "v2", Parent: "v1", Hash: f.h["v2"], Step: declV2},
-		{Ref: "v3", Parent: "v2", Hash: f.h["v3"], Step: declV3},
-		{Ref: "v2b", Parent: "v1", Hash: f.h["v2b"], Step: declV2b},
+		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
+		{Ref: "v2", Parent: "v1", Hash: f.h["v2"], Step: stmts(declV2)},
+		{Ref: "v3", Parent: "v2", Hash: f.h["v3"], Step: stmts(declV3)},
+		{Ref: "v2b", Parent: "v1", Hash: f.h["v2b"], Step: stmts(declV2b)},
 	}
 }
 
@@ -91,7 +91,7 @@ func (f declFixture) input(target string) DeclarativeInput {
 		"v1": createScript(declV1), "v2": createScript(declV1, declV2),
 		"v3": createScript(declV1, declV2, declV3), "v2b": createScript(declV1, declV2b),
 	}
-	return DeclarativeInput{Target: target, Versions: f.versions(), CreateScript: creates[target]}
+	return DeclarativeInput{Target: target, Versions: f.versions(), CreateScript: stmts(creates[target])}
 }
 
 func (d *testDB) declare(in DeclarativeInput) run {
@@ -379,7 +379,7 @@ func TestDeclarativeResumesFromStatement(t *testing.T) {
 	}
 	wantVerdict(t, e.declare(in), VerdictFailed)
 	in = f.input("v2")
-	in.Versions[1].Step = append([]string{"ALTER TABLE public.orders ADD COLUMN total integer"}, declV2[1:]...)
+	in.Versions[1].Step = stmts(append([]string{"ALTER TABLE public.orders ADD COLUMN total integer"}, declV2[1:]...))
 	r = e.declare(in)
 	wantVerdict(t, r, VerdictRefused)
 	if !strings.Contains(r.err.Error(), "differ from the stored step") {
@@ -437,10 +437,10 @@ func TestDeclarativeLatestAncestorWinsOnARepeatedHash(t *testing.T) {
 	}
 	hv4 := mustHash(t, scratch.db, nil)
 	versions := []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: declV1},
-		{Ref: "v2", Parent: "v1", Hash: f.h["v2"], Step: declV2},
-		{Ref: "v3r", Parent: "v2", Hash: f.h["v1"], Step: revert},
-		{Ref: "v4", Parent: "v3r", Hash: hv4, Step: v4},
+		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
+		{Ref: "v2", Parent: "v1", Hash: f.h["v2"], Step: stmts(declV2)},
+		{Ref: "v3r", Parent: "v2", Hash: f.h["v1"], Step: stmts(revert)},
+		{Ref: "v4", Parent: "v3r", Hash: hv4, Step: stmts(v4)},
 	}
 	d := newTestDB(t)
 	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
@@ -457,8 +457,8 @@ func TestDeclarativeStepMissingItsHashLeavesNothing(t *testing.T) {
 	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
 	in := f.input("v3")
 	in.Versions = []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: declV1},
-		{Ref: "v3", Parent: "v1", Hash: f.h["v3"], Step: []string{"CREATE TABLE public.audit (id bigint)"}},
+		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
+		{Ref: "v3", Parent: "v1", Hash: f.h["v3"], Step: stmts([]string{"CREATE TABLE public.audit (id bigint)"})},
 	}
 	for range 2 { // every run refuses the same way
 		r := d.declare(in)
@@ -488,7 +488,7 @@ func TestDeclarativeNeedsApproval(t *testing.T) {
 	for _, s := range createScript(declV1, declV2, drop) {
 		scratch.exec(s)
 	}
-	versions := append(f.versions()[:2], DeclarativeVersion{Ref: "v3d", Parent: "v2", Hash: mustHash(t, scratch.db, nil), Step: drop})
+	versions := append(f.versions()[:2], DeclarativeVersion{Ref: "v3d", Parent: "v2", Hash: mustHash(t, scratch.db, nil), Step: stmts(drop)})
 	in := DeclarativeInput{Target: "v3d", Versions: versions, Approval: ApproveAdditiveOnly}
 	r := d.declare(in)
 	wantVerdict(t, r, VerdictNeedsApproval)
@@ -564,16 +564,16 @@ func TestDeclarativeInputRefusals(t *testing.T) {
 		{"duplicate ref", func(in *DeclarativeInput) { in.Versions[3].Ref = "v2" }, "lists version v2 twice"},
 		{"bad digest", func(in *DeclarativeInput) { in.Versions[0].Hash.Digest = "sha256:xyz" }, "hashes are not"},
 		{"cycle", func(in *DeclarativeInput) { in.Versions[0].Parent = "v3" }, "form a cycle"},
-		{"two statements in one entry", func(in *DeclarativeInput) { in.Versions[2].Step = []string{"SELECT 1; SELECT 2"} }, "statement 1 must hold exactly one"},
-		{"transaction control", func(in *DeclarativeInput) { in.Versions[2].Step = []string{"COMMIT"} }, "the step is refused"},
-		{"create script", func(in *DeclarativeInput) { in.CreateScript = []string{""} }, "the create script is refused"},
+		{"two statements in one entry", func(in *DeclarativeInput) { in.Versions[2].Step = stmts([]string{"SELECT 1; SELECT 2"}) }, "statement 1 must hold exactly one"},
+		{"transaction control", func(in *DeclarativeInput) { in.Versions[2].Step = stmts([]string{"COMMIT"}) }, "the step is refused"},
+		{"create script", func(in *DeclarativeInput) { in.CreateScript = stmts([]string{""}) }, "the create script is refused"},
 		{"algorithm", func(in *DeclarativeInput) { in.Versions[2].Hash.Algorithm = 99 }, "catalog hash algorithm 99"},
 		{"namespace", func(in *DeclarativeInput) { in.Namespaces = []string{"zentoris"} }, "can never be owned"},
 		{"approval", func(in *DeclarativeInput) { in.Approval = "some" }, "approval rule"},
-		{"off-line step size", func(in *DeclarativeInput) { in.Versions[3].Step = []string{strings.Repeat("-", MaxFileBytes)} }, "the step is 2097155 bytes"},
+		{"off-line step size", func(in *DeclarativeInput) { in.Versions[3].Step = stmts([]string{strings.Repeat("-", MaxFileBytes)}) }, "the step is 2097155 bytes"},
 		{"total size", func(in *DeclarativeInput) {
 			for i := range in.Versions {
-				in.Versions[i].Step = []string{"SELECT '" + strings.Repeat("x", MaxFileBytes-20) + "'"}
+				in.Versions[i].Step = stmts([]string{"SELECT '" + strings.Repeat("x", MaxFileBytes-20) + "'"})
 			}
 			in.CreateScript = in.Versions[0].Step
 		}, "the lineage's steps and create script total"},
@@ -595,20 +595,20 @@ func TestDeclarativeInputRefusals(t *testing.T) {
 }
 
 func TestParseStepRunsAloneOnlyWhenNeeded(t *testing.T) {
-	step, msg := parseStep(declV2)
+	step, msg := parseStep(stmts(declV2))
 	if msg != "" || step.transactional || len(step.stmts) != 3 || !step.stmts[1].RunsAlone {
 		t.Fatalf("v2: %q %+v", msg, step)
 	}
-	step, msg = parseStep(declV3)
+	step, msg = parseStep(stmts(declV3))
 	if msg != "" || !step.transactional || step.destructive {
 		t.Fatalf("v3: %q %+v", msg, step)
 	}
-	step, msg = parseStep([]string{"ALTER TABLE public.orders DROP COLUMN note -- trailing comment"})
+	step, msg = parseStep(stmts([]string{"ALTER TABLE public.orders DROP COLUMN note -- trailing comment"}))
 	if msg != "" || !step.destructive || len(step.stmts) != 1 {
 		t.Fatalf("drop: %q %+v", msg, step)
 	}
 	// A directive in the first entry is the entry's comment, not the step's header.
-	step, msg = parseStep([]string{"-- zentoris:txmode none\nSET search_path = public", "CREATE TABLE public.t (id int)"})
+	step, msg = parseStep(stmts([]string{"-- zentoris:txmode none\nSET search_path = public", "CREATE TABLE public.t (id int)"}))
 	if msg != "" || !step.transactional || len(step.stmts) != 2 {
 		t.Fatalf("directive: %q %+v", msg, step)
 	}
@@ -620,7 +620,7 @@ func TestDeclarativeGrantToMissingRoleFailsItsStep(t *testing.T) {
 	d := newTestDB(t)
 	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
 	in := f.input("v2")
-	in.Versions[1].Step = []string{"CREATE TABLE public.audit (id bigint)", "GRANT SELECT ON public.audit TO ztr_role_missing"}
+	in.Versions[1].Step = stmts([]string{"CREATE TABLE public.audit (id bigint)", "GRANT SELECT ON public.audit TO ztr_role_missing"})
 	r := d.declare(in)
 	wantVerdict(t, r, VerdictFailed)
 	wantEqual(t, "error", r.res.Errors[0], RunError{SQLState: "42704", Condition: "undefined_object", File: "v2", Statement: 2})
@@ -759,8 +759,8 @@ func TestDeclarativeResumeRunsEachStatementOnce(t *testing.T) {
 		"INSERT INTO public.orders VALUES (2, 'b')",
 	}
 	in := DeclarativeInput{Target: "v2n", Versions: []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: declV1},
-		{Ref: "v2n", Parent: "v1", Hash: mustScratchHash(t, declV1, step[1:2]), Step: step},
+		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
+		{Ref: "v2n", Parent: "v1", Hash: mustScratchHash(t, declV1, step[1:2]), Step: stmts(step)},
 	}}
 	for _, crashAfter := range []int{1, 2} {
 		t.Run(fmt.Sprint(crashAfter), func(t *testing.T) {
@@ -786,8 +786,8 @@ func TestDeclarativeParentIsCheckedBeforeTheFirstStep(t *testing.T) {
 	f := fixture(t)
 	// v2's step runs statement by statement; v3x's, straight after v1, in one transaction.
 	v3x := DeclarativeInput{Target: "v3x", Versions: []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: declV1},
-		{Ref: "v3x", Parent: "v1", Hash: mustScratchHash(t, declV1, declV3), Step: declV3},
+		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
+		{Ref: "v3x", Parent: "v1", Hash: mustScratchHash(t, declV1, declV3), Step: stmts(declV3)},
 	}}
 	for _, in := range []DeclarativeInput{f.input("v2"), v3x} {
 		t.Run(in.Target, func(t *testing.T) {
@@ -937,4 +937,13 @@ func TestDeclarativeAsTheDatabaseOwner(t *testing.T) {
 	if got := mustHash(t, app, nil); got != f.h["v3"] {
 		t.Fatalf("hash as the owner = %+v, want %+v", got, f.h["v3"])
 	}
+}
+
+// stmts makes a stored statement list without time limits of its own.
+func stmts(sqls []string) []DeclarativeStatement {
+	out := make([]DeclarativeStatement, len(sqls))
+	for i, s := range sqls {
+		out[i] = DeclarativeStatement{SQL: s}
+	}
+	return out
 }

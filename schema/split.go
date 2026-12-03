@@ -15,6 +15,9 @@ type Statement struct {
 	RunsAlone bool
 
 	tokens []token
+	// timeoutMs and lockTimeoutMs are a declarative statement's own time limits; 0 is
+	// the run's (see DeclarativeStatement).
+	timeoutMs, lockTimeoutMs int64
 }
 
 // Split splits a file's SQL into statements as PostgreSQL reads them: a semicolon ends

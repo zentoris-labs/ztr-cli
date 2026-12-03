@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -122,6 +123,37 @@ func runnerSQL(err error) error {
 	return &runnerSQLError{pgErr}
 }
 
+// limitError is a statement that ran into a time limit of its own: its statement
+// timeout (SQLSTATE 57014) or its lock timeout (55P03). It unwraps to the server error,
+// so a lock timeout is still retried.
+type limitError struct {
+	err  *pgconn.PgError
+	what string // "timeout" or "lock timeout"
+	ms   int64
+}
+
+func (e *limitError) Error() string { return e.err.Error() }
+func (e *limitError) Unwrap() error { return e.err }
+
+// statementLimit marks the error of statement s, which ran for elapsed, as its own time
+// limit when s has the limit the error is about, the statement ran at least that long
+// and the run's context did not end it; other errors (a cancel from elsewhere, a NOWAIT)
+// pass unchanged.
+func statementLimit(ctx context.Context, err error, s Statement, elapsed time.Duration) error {
+	var pgErr *pgconn.PgError
+	if ctx.Err() != nil || !errors.As(err, &pgErr) {
+		return err
+	}
+	ms := elapsed.Milliseconds()
+	switch {
+	case pgErr.Code == "57014" && s.timeoutMs > 0 && ms >= s.timeoutMs:
+		return &limitError{err: pgErr, what: "timeout", ms: s.timeoutMs}
+	case pgErr.Code == "55P03" && s.lockTimeoutMs > 0 && ms >= s.lockTimeoutMs:
+		return &limitError{err: pgErr, what: "lock timeout", ms: s.lockTimeoutMs}
+	}
+	return err
+}
+
 // sessionRefused is a unit that could not get a session: the server kept refusing new
 // connections for the run's attempts. Nothing of the unit ran.
 type sessionRefused struct {
@@ -145,6 +177,7 @@ func filterError(err error, file string, statement int) RunError {
 	var own *runnerError
 	var ownSQL *runnerSQLError
 	var refused *sessionRefused
+	var limit *limitError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		re.Message = "the run's deadline passed"
@@ -159,6 +192,9 @@ func filterError(err error, file string, statement int) RunError {
 		re.SQLState, re.Condition = ownSQL.err.Code, conditionNames[ownSQL.err.Code]
 		re.Statement = 0
 		re.Message = "a statement of the runner itself failed, not one of the file"
+	case errors.As(err, &limit):
+		re.SQLState, re.Condition = limit.err.Code, conditionNames[limit.err.Code]
+		re.Message = fmt.Sprintf("the statement exceeded its %s of %dms", limit.what, limit.ms)
 	case errors.As(err, &pgErr):
 		re.SQLState = pgErr.Code
 		re.Condition = conditionNames[pgErr.Code]

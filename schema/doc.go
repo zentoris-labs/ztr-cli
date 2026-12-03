@@ -292,7 +292,14 @@
 // refused first adoption shows the difference from them. A step that cannot run in one
 // transaction runs statement by statement, records the schema each part left, and
 // resumes by position only on that schema; a change made meanwhile refuses the run with
-// the difference. A step whose statements all ran without producing its version's hash
+// the difference. Each stored statement (DeclarativeStatement) may carry its own
+// statement and lock timeouts, in milliseconds; they bound only that statement - set
+// for its transaction, or for its own session when it runs alone - and the run's apply
+// to every other. A statement past its timeout fails its step (SQLSTATE 57014, the
+// message naming the timeout); one past its lock timeout fails as a lock timeout,
+// retried like any other. The limits are not part of a step's checksum, so a step
+// resumes by position whatever its limits. A step whose statements all ran without
+// producing its version's hash
 // is refused, not failed: a transactional one is rolled back, any other stays partly
 // applied, recorded as such, and every later run refuses it the same way until the owned
 // namespaces have the version's schema (the step is then recorded) or its parent's again

@@ -49,7 +49,8 @@ import (
 // login role's settings switch to included), never as a role a migration switched to.
 // Every session turns transaction_timeout off (on servers that have it), and every
 // statement runs with a short lock_timeout and statement_timeout 0, set again before
-// each statement; the run's context is its only time limit, and a cancelled context
+// each statement (a declarative statement may carry its own, see DeclarativeStatement);
+// the run's context is its only other time limit, and a cancelled context
 // cancels the running statement on the server. A statement that times out waiting for a
 // lock is retried with backoff, and the run fails after a bounded number of attempts.
 // Each statement is sent through the extended query protocol, so a statement text
@@ -730,19 +731,41 @@ func (r *runner) open(ctx context.Context) (*pgconn.PgConn, func(), error) {
 // the transaction (local) or the session, so a statement or a database or role default
 // cannot change either for the next statement. The run's context bounds a statement.
 func (r *runner) pinTimeouts(ctx context.Context, local bool) error {
-	return r.exec(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1, $2::pg_catalog.bool), pg_catalog.set_config('statement_timeout', '0', $2::pg_catalog.bool)`,
-		fmt.Sprintf("%dms", r.lockTimeout.Milliseconds()), fmt.Sprint(local))
+	return r.setTimeouts(ctx, local, r.lockTimeout.Milliseconds(), 0)
 }
 
-// runStatement runs one migration statement with the timeouts pinned first.
-func (r *runner) runStatement(ctx context.Context, file string, k int, sql string, inTx bool) error {
-	if err := r.pinTimeouts(ctx, inTx); err != nil {
+// setTimeouts sets lock_timeout and statement_timeout, in milliseconds, for the
+// transaction (local) or the session.
+func (r *runner) setTimeouts(ctx context.Context, local bool, lockMs, stmtMs int64) error {
+	return r.exec(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1, $3::pg_catalog.bool), pg_catalog.set_config('statement_timeout', $2, $3::pg_catalog.bool)`,
+		fmt.Sprintf("%dms", lockMs), fmt.Sprintf("%dms", stmtMs), fmt.Sprint(local))
+}
+
+// runStatement runs one migration statement with the timeouts pinned first: the run's,
+// or the statement's own where it has them (a declarative statement), set for the
+// transaction (inTx) or the session. After a statement that had its own, the run's are
+// set again, so they bound only that statement - not the next one, nor the runner's own
+// SQL after it (the ledger write, the catalog hash, the COMMIT).
+func (r *runner) runStatement(ctx context.Context, file string, k int, s Statement, inTx bool) error {
+	own := s.timeoutMs > 0 || s.lockTimeoutMs > 0
+	if own {
+		if err := r.setTimeouts(ctx, inTx, cmp.Or(s.lockTimeoutMs, r.lockTimeout.Milliseconds()), s.timeoutMs); err != nil {
+			return err
+		}
+	} else if err := r.pinTimeouts(ctx, inTx); err != nil {
 		return err
 	}
 	r.file, r.stmt = file, k+1
 	defer func() { r.stmt = 0 }()
-	_, _, err := execParams(ctx, r.pc, sql) // the file's own statement: its errors are the file's
-	return err
+	start := time.Now()
+	_, _, err := execParams(ctx, r.pc, s.SQL) // the file's own statement: its errors are the file's
+	if err != nil {
+		return statementLimit(ctx, err, s, time.Since(start))
+	}
+	if own {
+		return r.pinTimeouts(ctx, inTx)
+	}
+	return nil
 }
 
 // guard locks file's ledger row in the current transaction and fails unless it is what
@@ -852,7 +875,7 @@ func (r *runner) applyTransactional(ctx context.Context, m Migration, clearMarke
 			return 0, err
 		}
 		for k, s := range m.Statements {
-			if err := r.runStatement(ctx, m.Name, k, s.SQL, true); err != nil {
+			if err := r.runStatement(ctx, m.Name, k, s, true); err != nil {
 				return k + 1, err
 			}
 		}
@@ -942,7 +965,7 @@ func (r *runner) applyStepwise(ctx context.Context, p pendingStep, clearMarker b
 				return 0, err
 			}
 			for k := from; k < end; k++ {
-				if err := r.runStatement(ctx, m.Name, k, stmts[k].SQL, true); err != nil {
+				if err := r.runStatement(ctx, m.Name, k, stmts[k], true); err != nil {
 					return k + 1, err
 				}
 			}
@@ -1058,7 +1081,7 @@ func (r *runner) runAlone(ctx context.Context, m Migration, k int, lo **leftover
 				return err
 			}
 			*lo = &cur
-			if stmtErr = r.runStatement(ctx, m.Name, k, s.SQL, false); stmtErr != nil {
+			if stmtErr = r.runStatement(ctx, m.Name, k, s, false); stmtErr != nil {
 				return nil
 			}
 			if err := r.inTx(ctx, func() error {

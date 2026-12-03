@@ -28,10 +28,28 @@ type DeclarativeVersion struct {
 	Hash CatalogHash `json:"hash"`
 	// Step is the stored statement list that takes the parent's schema to this
 	// version's, in order, one SQL statement per entry. It is run as stored, never
-	// regenerated. It is checked like a migration file, so its statements joined may
-	// not exceed MaxFileBytes.
-	Step []string `json:"step"`
+	// regenerated. It is checked like a migration file, so its statements' SQL joined
+	// may not exceed MaxFileBytes.
+	Step []DeclarativeStatement `json:"step"`
 }
+
+// DeclarativeStatement is one stored statement of a declarative step or create script,
+// with the time limits it runs under.
+type DeclarativeStatement struct {
+	// SQL is exactly one SQL statement.
+	SQL string `json:"sql"`
+	// TimeoutMs bounds how long the statement runs (its statement_timeout), in
+	// milliseconds; 0 means no bound but the run's context, as for a statement without
+	// one. A statement that runs longer fails its step.
+	TimeoutMs int64 `json:"timeoutMs,omitempty"`
+	// LockTimeoutMs bounds how long the statement waits for each lock (its
+	// lock_timeout), in milliseconds; 0 means the run's own. A statement that waits
+	// longer fails as a lock timeout, which the run retries like any other.
+	LockTimeoutMs int64 `json:"lockTimeoutMs,omitempty"`
+}
+
+// maxTimeoutMs is the largest timeout PostgreSQL accepts, in milliseconds.
+const maxTimeoutMs = 1<<31 - 1
 
 // DeclarativeInput is what one declarative run applies, and the rules it follows.
 type DeclarativeInput struct {
@@ -43,8 +61,8 @@ type DeclarativeInput struct {
 	Versions []DeclarativeVersion
 	// CreateScript takes an empty database to the target's schema, one SQL statement
 	// per entry. It runs only on an empty database with an empty ledger. Like a step,
-	// at most MaxFileBytes.
-	CreateScript []string
+	// at most MaxFileBytes of SQL.
+	CreateScript []DeclarativeStatement
 	// TargetCatalog, when set, is the target's canonical rows as ReadCatalog returns
 	// them, read on the PostgreSQL major of the target's Hash; they must hash to it, and
 	// may not exceed 64 MiB. When a first adoption is refused, the result then shows how
@@ -344,10 +362,10 @@ func (r *runner) validateDeclarative() bool {
 }
 
 // stepBytes is the size of a stored statement list as parseStep joins it.
-func stepBytes(stmts []string) int {
+func stepBytes(stmts []DeclarativeStatement) int {
 	n := 0
 	for _, s := range stmts {
-		n += len(s) + len("\n;\n")
+		n += len(s.SQL) + len("\n;\n")
 	}
 	return n
 }
@@ -355,11 +373,15 @@ func stepBytes(stmts []string) int {
 // parseStep checks a stored statement list as one migration file: one statement per
 // entry, every per-file refusal applied, and run statement by statement (txmode none)
 // when one of its statements cannot run in a transaction. It returns why it is refused,
-// or "".
-func parseStep(stmts []string) (parsedStep, string) {
+// or "". Each statement keeps its own time limits; they are not part of the step's
+// checksum or statement digest, so a step resumes by position whatever its limits.
+func parseStep(stmts []DeclarativeStatement) (parsedStep, string) {
 	nonTx := false
 	for i, s := range stmts {
-		got, err := Split(s)
+		if s.TimeoutMs < 0 || s.TimeoutMs > maxTimeoutMs || s.LockTimeoutMs < 0 || s.LockTimeoutMs > maxTimeoutMs {
+			return parsedStep{}, fmt.Sprintf("statement %d: a timeout must be 0 to %d milliseconds", i+1, maxTimeoutMs)
+		}
+		got, err := Split(s.SQL)
 		if err != nil || len(got) != 1 {
 			return parsedStep{}, fmt.Sprintf("statement %d must hold exactly one SQL statement", i+1)
 		}
@@ -373,7 +395,7 @@ func parseStep(stmts []string) (parsedStep, string) {
 	}
 	b.WriteString(";\n")
 	for _, s := range stmts {
-		b.WriteString(s)
+		b.WriteString(s.SQL)
 		b.WriteString("\n;\n")
 	}
 	rep, parsed := analyzeFile("step.sql", []byte(b.String()))
@@ -386,6 +408,9 @@ func parseStep(stmts []string) (parsedStep, string) {
 	}
 	if len(parsed) != len(stmts) {
 		return parsedStep{}, "every entry must hold exactly one SQL statement"
+	}
+	for i, s := range stmts {
+		parsed[i].timeoutMs, parsed[i].lockTimeoutMs = s.TimeoutMs, s.LockTimeoutMs
 	}
 	return parsedStep{stmts: parsed, checksum: statementsDigest(parsed), transactional: !nonTx, destructive: rep.Destructive}, ""
 }
