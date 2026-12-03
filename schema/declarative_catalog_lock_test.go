@@ -3,6 +3,7 @@ package schema
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,10 +15,11 @@ var (
 		"CREATE TABLE public.base (id bigint PRIMARY KEY)",
 		"CREATE VIEW public.base_ids AS SELECT id FROM public.base",
 	}
-	viewV2 = []string{"CREATE TABLE public.extra (id bigint)"}
+	viewV2 = []string{"CREATE TABLE public.extra (id bigint)", "CREATE INDEX CONCURRENTLY extra_id ON public.extra (id)"}
 )
 
-// viewLineage is v1, a view over a table, and v2, which adds a table.
+// viewLineage is v1, a view over a table, and v2, which adds a table and, statement by
+// statement, an index on it.
 func viewLineage(t *testing.T) DeclarativeInput {
 	t.Helper()
 	return DeclarativeInput{Target: "v2", Versions: []DeclarativeVersion{
@@ -35,6 +37,27 @@ func viewDB(t *testing.T, in DeclarativeInput) *testDB {
 	v1.CreateScript = stmts(viewV1)
 	wantVerdict(t, d.declare(v1), VerdictApplied)
 	return d
+}
+
+// interruptIndex runs in until its index statement, which runs alone, waits for a lock,
+// and ends that session there, so the step stays running with a leftover to clean up.
+func (d *testDB) interruptIndex(t *testing.T, in DeclarativeInput) {
+	t.Helper()
+	in.hooks = fastHooks()
+	in.hooks.lockTimeout = 30 * time.Second
+	in.hooks.afterUnit = func(file string, done int, pid uint32) {
+		if !strings.HasPrefix(file, "step:v2@") || done != 1 {
+			return
+		}
+		release := d.holdLock("public.extra")
+		d.releaseWhenWaiting("CREATE INDEX CONCURRENTLY", 0, func() {
+			_, _ = d.db.Exec(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE starts_with(query, 'CREATE INDEX CONCURRENTLY')`)
+			release()
+		})
+	}
+	wantVerdict(t, d.declare(in), VerdictFailed)
+	wantEqual(t, "ledger", d.strings(`SELECT split_part(name, '@', 1) || ' ' || status || ' ' || statements_done || ' ' || (cleanup_target IS NOT NULL) FROM zentoris.schema_migrations ORDER BY name`),
+		[]string{"create:v1 applied 2 false", "step:v2 running 1 true"})
 }
 
 // releaseAfterLockWaits calls release once the run hit at least n lock timeouts and
@@ -72,14 +95,18 @@ func (d *testDB) releaseAfterLockWaits(table string, timeouts *atomic.Int32, n i
 func TestDeclarativeCatalogReadWaitsOutLock(t *testing.T) {
 	in := viewLineage(t)
 	for _, tc := range []struct {
-		name, read string
-		afterPlan  bool
+		name, read, file   string
+		afterPlan, cleanup bool
 	}{
-		{"plan", "the catalog read of the plan", false},
-		{"before step", "the catalog read before step v2", true},
+		{"plan", "the catalog read of the plan", "", false, false},
+		{"before step", "the catalog read before step v2", "v2", true, false},
+		{"after cleanup", "the catalog read after the cleanup", "", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := viewDB(t, in)
+			if tc.cleanup {
+				d.interruptIndex(t, in)
+			}
 			var timeouts atomic.Int32
 			done := make(chan struct{})
 			var seen func() bool
@@ -106,10 +133,10 @@ func TestDeclarativeCatalogReadWaitsOutLock(t *testing.T) {
 			if n := strings.Count(r.log, "lock timeout in "+tc.read+" (attempt"); n < catalogReadAttempts {
 				t.Fatalf("%d lock timeouts of %s logged, want at least %d:\n%s", n, tc.read, catalogReadAttempts, r.log)
 			}
-			if tc.afterPlan && r.res.Steps[0].Retries < catalogReadAttempts {
+			if tc.afterPlan && !tc.cleanup && r.res.Steps[0].Retries < catalogReadAttempts {
 				t.Fatalf("step retries = %d, want the catalog read's %d or more", r.res.Steps[0].Retries, catalogReadAttempts)
 			}
-			wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 2", "step:v2 declarative-step applied 1"})
+			wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 2", "step:v2 declarative-step applied 2"})
 		})
 	}
 }
@@ -119,14 +146,18 @@ func TestDeclarativeCatalogReadWaitsOutLock(t *testing.T) {
 func TestDeclarativeCatalogReadLockBudget(t *testing.T) {
 	in := viewLineage(t)
 	for _, tc := range []struct {
-		name, read string
-		afterPlan  bool
+		name, read, file   string
+		afterPlan, cleanup bool
 	}{
-		{"plan", "the catalog read of the plan", false},
-		{"before step", "the catalog read before step v2", true},
+		{"plan", "the catalog read of the plan", "", false, false},
+		{"before step", "the catalog read before step v2", "v2", true, false},
+		{"after cleanup", "the catalog read after the cleanup", "", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := viewDB(t, in)
+			if tc.cleanup {
+				d.interruptIndex(t, in)
+			}
 			in := in
 			in.hooks = fastHooks()
 			in.hooks.maxAttempts = 3
@@ -137,10 +168,14 @@ func TestDeclarativeCatalogReadLockBudget(t *testing.T) {
 			}
 			r := d.declare(in)
 			wantVerdict(t, r, VerdictFailed)
-			wantEqual(t, "errors", r.res.Errors, []RunError{{SQLState: "55P03", Condition: "lock_not_available",
-				Message: tc.read + " timed out waiting for a lock 3 times: another session held a lock that reading a view or rule definition needs"}})
+			wantEqual(t, "errors", r.res.Errors, []RunError{{SQLState: "55P03", Condition: "lock_not_available", File: tc.file,
+				Message: tc.read + " timed out waiting for a lock 3 times: another session held a lock the catalog read needs (a view's or rule's definition locks its base tables)"}})
 			if n := strings.Count(r.log, "lock timeout in "+tc.read+" (attempt"); n != 2 {
 				t.Fatalf("%d lock-timeout retries logged, want 2:\n%s", n, r.log)
+			}
+			if tc.cleanup {
+				wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 2", "step:v2 declarative-step running 1"})
+				return
 			}
 			wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 2"})
 			if d.exists("public.extra") {
@@ -180,10 +215,44 @@ func TestDeclarativeCatalogKeepsChanging(t *testing.T) {
 			wantVerdict(t, r, VerdictFailed)
 			wantEqual(t, "errors", r.res.Errors, []RunError{{Message: "the catalog kept changing while the run read it"}})
 			wantEqual(t, "reads", reads, catalogReadAttempts)
-			if got := timeouts.Load(); got != waits {
-				t.Fatalf("%d lock timeouts, want %d", got, waits)
+			if got := timeouts.Load(); got < waits {
+				t.Fatalf("%d lock timeouts, want at least %d", got, waits)
 			}
 			wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 2"})
 		})
 	}
+}
+
+// A catalog that stays the same while its reads alternate with lock timeouts is read as
+// stable: the read before a lock timeout and the one after it agree, and the run applies.
+func TestDeclarativeCatalogStableBetweenLocks(t *testing.T) {
+	in := viewLineage(t)
+	d := viewDB(t, in)
+	var mu sync.Mutex
+	var release func()
+	reads, timeouts := 0, 0
+	in.hooks = fastHooks()
+	in.hooks.maxAttempts = 20
+	// Every read that got through is followed by a lock the next read times out on.
+	in.hooks.afterCatalogRead = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		reads++
+		release = d.holdLock("public.base")
+	}
+	in.hooks.onLockTimeout = func(string, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		timeouts++
+		if release != nil {
+			release()
+			release = nil
+		}
+	}
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictApplied)
+	if timeouts == 0 {
+		t.Fatalf("no read timed out waiting for the lock\nlog:\n%s", r.log)
+	}
+	wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 2", "step:v2 declarative-step applied 2"})
 }

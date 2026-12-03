@@ -89,7 +89,8 @@ type applyHooks struct {
 	// afterUnit runs after each committed unit of a step (a transaction, or a statement
 	// that runs alone) with the statements done so far and the backend's process id.
 	afterUnit func(file string, done int, pid uint32)
-	// onLockTimeout runs after a statement hit lock_timeout, before the backoff.
+	// onLockTimeout runs after a statement or a catalog read hit lock_timeout, before
+	// the backoff; a catalog read passes its name as file.
 	onLockTimeout func(file string, attempt int)
 	// lockPoll is the pause between attempts to take the advisory lock.
 	lockPoll time.Duration
@@ -181,8 +182,8 @@ type StepResult struct {
 	// ResumedFrom counts the statements an earlier run had already applied; 0 for a
 	// step that started in this run.
 	ResumedFrom int `json:"resumedFrom"`
-	// Retries counts the statements and transactions of the step retried after a lock
-	// timeout.
+	// Retries counts the statements and transactions of the step, and the catalog reads
+	// right before it, retried after a lock timeout.
 	Retries    int   `json:"retries"`
 	DurationMs int64 `json:"durationMs"`
 }

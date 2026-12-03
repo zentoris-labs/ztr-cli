@@ -988,7 +988,12 @@ func (r *runner) checkParent(ctx context.Context, p declPending) bool {
 		base, _, err = r.readBaseline(ctx)
 		return err
 	}); err != nil {
-		r.fail(filterError(err, "", 0))
+		file := ""
+		var lockErr *catalogLockError
+		if errors.As(err, &lockErr) {
+			file = p.display
+		}
+		r.fail(filterError(err, file, 0))
 		return false
 	}
 	lh := live.hash()
@@ -1119,8 +1124,9 @@ func (r *runner) readLiveCatalog(ctx context.Context, what string) (*catalog, er
 		var pgErr *pgconn.PgError
 		if err != nil && errors.As(err, &pgErr) && pgErr.Code == "55P03" && ctx.Err() == nil {
 			locked++
+			// The read before a lock timeout still counts: two reads that agree show
+			// the catalog the same at both.
 			if r.backoffAfter(ctx, err, locked, what, 0) {
-				prev = nil
 				continue
 			}
 			if ctx.Err() != nil {

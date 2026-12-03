@@ -206,7 +206,7 @@ func filterError(err error, file string, statement int) RunError {
 		re.Message = fmt.Sprintf("the server refused a new session %d times; the next unit did not start, and a later run resumes from there", refused.attempts)
 	case errors.As(err, &catalogLock):
 		re.SQLState, re.Condition = catalogLock.err.Code, conditionNames[catalogLock.err.Code]
-		re.Message = fmt.Sprintf("%s timed out waiting for a lock %d times: another session held a lock that reading a view or rule definition needs", catalogLock.what, catalogLock.attempts)
+		re.Message = fmt.Sprintf("%s timed out waiting for a lock %d times: another session held a lock the catalog read needs (a view's or rule's definition locks its base tables)", catalogLock.what, catalogLock.attempts)
 	case errors.As(err, &ownSQL):
 		re.SQLState, re.Condition = ownSQL.err.Code, conditionNames[ownSQL.err.Code]
 		re.Statement = 0
