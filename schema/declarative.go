@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // DeclarativeVersion is one published version of a declarative schema, as the lineage
@@ -485,7 +487,7 @@ func (r *runner) declarativeSession(ctx context.Context) {
 				return err
 			}
 		}
-		pl.live, err = r.readLiveCatalog(ctx)
+		pl.live, err = r.readLiveCatalog(ctx, "the catalog read of the plan")
 		return err
 	}); err != nil {
 		r.readFailed(err)
@@ -663,6 +665,7 @@ func (r *runner) declarativeSession(ctx context.Context) {
 		return
 	}
 	for i, p := range pending {
+		r.retries = 0 // the catalog read before the step counts as the step's
 		if p.parent != nil && !r.checkParent(ctx, p) {
 			r.res.Pending = r.res.Pending[i:]
 			return
@@ -670,7 +673,6 @@ func (r *runner) declarativeSession(ctx context.Context) {
 		step := StepResult{Name: p.display, Checksum: p.mig.Checksum, Transactional: p.mig.Transactional,
 			Destructive: p.destructive, Statements: len(p.mig.Statements), ResumedFrom: p.done}
 		begin := time.Now()
-		r.retries = 0
 		r.kind = p.kind
 		v := p.version
 		r.afterStep = func(ctx context.Context, m Migration) error { return r.recordVersion(ctx, v) }
@@ -722,7 +724,7 @@ func (r *runner) reread(ctx context.Context, pl *declPlan) bool {
 		if pl.base, _, err = r.readBaseline(ctx); err != nil {
 			return err
 		}
-		pl.live, err = r.readLiveCatalog(ctx)
+		pl.live, err = r.readLiveCatalog(ctx, "the catalog read after the cleanup")
 		return err
 	}); err != nil {
 		r.readFailed(err)
@@ -980,7 +982,7 @@ func (r *runner) checkParent(ctx context.Context, p declPending) bool {
 	var base *baselineRecord
 	if err := r.unit(ctx, true, func() error {
 		var err error
-		if live, err = r.readLiveCatalog(ctx); err != nil {
+		if live, err = r.readLiveCatalog(ctx, "the catalog read before step "+p.display); err != nil {
 			return err
 		}
 		base, _, err = r.readBaseline(ctx)
@@ -1104,18 +1106,38 @@ func (r *runner) refuseMismatch(p declPending, done int, live *catalog, base *ba
 }
 
 // readLiveCatalog reads the owned namespaces' catalog in the current session, in
-// read-only transactions, until two reads in a row agree.
-func (r *runner) readLiveCatalog(ctx context.Context) (*catalog, error) {
+// read-only transactions, until two reads in a row agree. A read that times out waiting
+// for a lock - a view's definition locks its base tables - is retried with the run's
+// backoff, up to maxAttempts like a statement, and does not count as a change of the
+// catalog; what names the read in the log and in the error when the lock outlasts that.
+func (r *runner) readLiveCatalog(ctx context.Context, what string) (*catalog, error) {
 	var prev *catalog
 	var lastErr error
-	for range catalogReadAttempts {
+	locked := 0
+	for read := 0; read < catalogReadAttempts; {
 		cat, err := r.readCatalogTx(ctx)
+		var pgErr *pgconn.PgError
+		if err != nil && errors.As(err, &pgErr) && pgErr.Code == "55P03" && ctx.Err() == nil {
+			locked++
+			if r.backoffAfter(ctx, err, locked, what, 0) {
+				prev = nil
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("%w: %w", ctx.Err(), err)
+			}
+			return nil, &catalogLockError{err: pgErr, what: what, attempts: locked}
+		}
+		read++
 		if err != nil {
 			if errors.Is(err, ErrUnsupportedServer) || ctx.Err() != nil {
 				return nil, err
 			}
 			lastErr, prev = err, nil
 			continue
+		}
+		if h := r.in.hooks; h != nil && h.afterCatalogRead != nil {
+			h.afterCatalogRead()
 		}
 		if prev != nil && prev.hash() == cat.hash() {
 			return cat, nil

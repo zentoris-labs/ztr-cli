@@ -283,7 +283,10 @@
 // namespaces hold no relation, routine or type (an extension's members aside), no owned
 // namespace other than public exists, and the ledger is empty; objects in other
 // namespaces do not count. Before each step the run checks that the database is still at
-// the step's parent. A step is recorded only when the schema then has its version's
+// the step's parent. A read of the catalog that times out waiting for a lock - a view's
+// definition locks its base tables - is retried with backoff like a statement, apart from
+// the reads that wait for the catalog to stop changing, and fails as a lock timeout
+// naming the read. A step is recorded only when the schema then has its version's
 // hash, and the ledger keeps that hash and the rows it was computed from in
 // zentoris.schema_catalog; a drifted database is reported (Result.Drift) as the objects
 // whose rows differ from those, by category, never with a definition or comment text,

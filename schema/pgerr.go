@@ -110,6 +110,18 @@ type runnerSQLError struct{ err *pgconn.PgError }
 func (e *runnerSQLError) Error() string { return "the runner's own SQL failed: SQLSTATE " + e.err.Code }
 func (e *runnerSQLError) Unwrap() error { return e.err }
 
+// catalogLockError is a catalog read of the run that kept timing out waiting for a
+// lock, attempts times.
+type catalogLockError struct {
+	err      *pgconn.PgError
+	what     string
+	attempts int
+}
+
+func (e *catalogLockError) Error() string {
+	return fmt.Sprintf("schema: %s timed out waiting for a lock %d times", e.what, e.attempts)
+}
+
 // runnerSQL marks a server error as the runner's own; other errors pass unchanged.
 func runnerSQL(err error) error {
 	var pgErr *pgconn.PgError
@@ -181,6 +193,7 @@ func filterError(err error, file string, statement int) RunError {
 	var ownSQL *runnerSQLError
 	var refused *sessionRefused
 	var limit *limitError
+	var catalogLock *catalogLockError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		re.Message = "the run's deadline passed"
@@ -191,6 +204,9 @@ func filterError(err error, file string, statement int) RunError {
 	case errors.As(err, &refused):
 		re.SQLState, re.Condition = refused.code, conditionNames[refused.code]
 		re.Message = fmt.Sprintf("the server refused a new session %d times; the next unit did not start, and a later run resumes from there", refused.attempts)
+	case errors.As(err, &catalogLock):
+		re.SQLState, re.Condition = catalogLock.err.Code, conditionNames[catalogLock.err.Code]
+		re.Message = fmt.Sprintf("%s timed out waiting for a lock %d times: another session held a lock that reading a view or rule definition needs", catalogLock.what, catalogLock.attempts)
 	case errors.As(err, &ownSQL):
 		re.SQLState, re.Condition = ownSQL.err.Code, conditionNames[ownSQL.err.Code]
 		re.Statement = 0

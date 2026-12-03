@@ -102,6 +102,9 @@ type applyHooks struct {
 	unitServer func(id string) string
 	// afterPlan runs after a declarative run's planning unit, before it writes anything.
 	afterPlan func()
+	// afterCatalogRead runs after each read of a declarative run's live catalog that
+	// did not fail, before it is compared with the read before.
+	afterCatalogRead func()
 }
 
 // Run defaults: a short lock_timeout, a bounded number of attempts and a capped
