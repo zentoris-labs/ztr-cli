@@ -136,12 +136,15 @@ func (e *limitError) Error() string { return e.err.Error() }
 func (e *limitError) Unwrap() error { return e.err }
 
 // statementLimit marks the error of statement s, which ran for elapsed, as its own time
-// limit when s has the limit the error is about, the statement ran at least that long
-// and the run's context did not end it; other errors (a cancel from elsewhere, a NOWAIT)
-// pass unchanged.
+// limit when s has the limit the error is about, the server raised the error from its
+// interrupt handler - where statement_timeout and lock_timeout fire - the statement ran
+// at least that long and the run's context did not end it. The handler is read from
+// the error's routine, which the server never localizes; an error without it, or from
+// anywhere else, passes unchanged: a NOWAIT or SKIP LOCKED failure is 55P03 too, and a
+// cancel from another session is 57014 from the same handler but before the limit.
 func statementLimit(ctx context.Context, err error, s Statement, elapsed time.Duration) error {
 	var pgErr *pgconn.PgError
-	if ctx.Err() != nil || !errors.As(err, &pgErr) {
+	if ctx.Err() != nil || !errors.As(err, &pgErr) || pgErr.Routine != "ProcessInterrupts" {
 		return err
 	}
 	ms := elapsed.Milliseconds()

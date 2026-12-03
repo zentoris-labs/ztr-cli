@@ -299,14 +299,13 @@
 // message naming the timeout); one past its lock timeout fails as a lock timeout,
 // retried like any other. The limits are not part of a step's checksum, so a step
 // resumes by position whatever its limits. A step whose statements all ran without
-// producing its version's hash
-// is refused, not failed: a transactional one is rolled back, any other stays partly
-// applied, recorded as such, and every later run refuses it the same way until the owned
-// namespaces have the version's schema (the step is then recorded) or its parent's again
-// (the step then runs from its start). A global default privilege of the role the run's
-// sessions start as refuses the run before anything else, each refusal carrying the
-// statement that removes it (RunError.Fix). The Result adds "lineage" (where the
-// database was found) and, for drift, "drift":
+// producing its version's hash is refused, not failed: a transactional one is rolled
+// back, any other stays partly applied, recorded as such, and every later run refuses it
+// the same way until the owned namespaces have the version's schema (the step is then
+// recorded) or its parent's again (the step then runs from its start). A global default
+// privilege of the role the run's sessions start as refuses the run before anything
+// else, each refusal carrying the statement that removes it (RunError.Fix). The Result
+// adds "lineage" (where the database was found) and, for drift, "drift":
 //
 //	"lineage": {"live": {"algorithm": 1, "serverMajor": 17, "digest": "sha256:<hex>"},
 //	            "match": "target | ancestor | descendant | diverged | none | empty | resuming",

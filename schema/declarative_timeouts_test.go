@@ -277,3 +277,75 @@ func TestDeclarativeStatementJSON(t *testing.T) {
 	}
 	wantEqual(t, "json", string(out), `{"sql":"SELECT 1"}`)
 }
+
+// A statement's limits end with it: the runner's own SQL after the last statement of a
+// transactional step (the ledger write, the catalog hash, the COMMIT) runs under the
+// run's lock timeout, not the statement's. Another session holds a lock on the ledger
+// while that statement runs, so the ledger write waits for it.
+func TestDeclarativeStatementLimitsEndWithTheStatement(t *testing.T) {
+	f := fixture(t)
+	d := newTestDB(t)
+	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+	sleep := "SELECT pg_sleep(2)"
+	in := timedLineage(t, f, []string{probeTable},
+		DeclarativeStatement{SQL: probeTable},
+		DeclarativeStatement{SQL: sleep, LockTimeoutMs: 50},
+	)
+	in.hooks = fastHooks()
+	in.hooks.lockTimeout = 20 * time.Second
+	in.hooks.maxAttempts = 3
+	held := make(chan bool, 1)
+	go func() {
+		for start := time.Now(); time.Since(start) < 50*time.Second; time.Sleep(10 * time.Millisecond) {
+			var n int
+			if d.db.QueryRow(`SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database()
+AND query = $1 AND state = 'active'`, sleep).Scan(&n) != nil || n == 0 {
+				continue
+			}
+			tx, err := d.other.Begin()
+			if err != nil {
+				break
+			}
+			_, err = tx.Exec(`LOCK TABLE zentoris.schema_migrations IN SHARE MODE`)
+			held <- err == nil
+			time.Sleep(3 * time.Second)
+			_ = tx.Rollback()
+			return
+		}
+		held <- false
+	}()
+	r := d.declare(in)
+	if !<-held {
+		t.Fatal("the ledger was never locked while the statement ran")
+	}
+	wantVerdict(t, r, VerdictApplied)
+	if n := strings.Count(r.log, "lock timeout in"); n != 0 {
+		t.Fatalf("%d lock timeouts: the statement's lock timeout bounded the runner's SQL after it:\n%s", n, r.log)
+	}
+}
+
+// A 55P03 that is not a lock timeout - NOWAIT - is reported as it is, not as the
+// statement's own lock timeout, even after the statement ran longer than that.
+func TestDeclarativeNowaitIsNotTheStatementsLockTimeout(t *testing.T) {
+	f := fixture(t)
+	d := newTestDB(t)
+	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+	d.exec("CREATE SCHEMA elsewhere")
+	d.exec("CREATE TABLE elsewhere.held (id int)")
+	d.exec(`CREATE FUNCTION elsewhere.lock_late() RETURNS void LANGUAGE plpgsql AS $f$
+BEGIN
+	PERFORM pg_sleep(0.3);
+	LOCK TABLE elsewhere.held IN ACCESS EXCLUSIVE MODE NOWAIT;
+END$f$`)
+	d.holdLock("elsewhere.held")
+	in := timedLineage(t, f, []string{probeTable},
+		DeclarativeStatement{SQL: probeTable},
+		DeclarativeStatement{SQL: "SELECT elsewhere.lock_late()", LockTimeoutMs: 100},
+	)
+	in.hooks = fastHooks()
+	in.hooks.maxAttempts = 1
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictFailed)
+	e := r.res.Errors[0]
+	wantEqual(t, "error", [4]string{e.SQLState, e.File, fmt.Sprint(e.Statement), e.Message}, [4]string{"55P03", "v2", "2", ""})
+}
