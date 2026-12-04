@@ -490,3 +490,50 @@ func TestHumanDuration(t *testing.T) {
 		}
 	}
 }
+
+// A declarative refusal that tells its author to add "the line below" carries that line in its
+// lines; the readable report prints each one under the finding, verbatim and on a line of its own,
+// so it can be copied as is.
+func TestPrintCompileReportPrintsAFindingsLines(t *testing.T) {
+	var buf bytes.Buffer
+	printCompileReport(&buf, &versionSchema{Status: "rejected", Type: "declarative", Report: json.RawMessage(
+		`{"accepted":false,"files":[],"lint":[],"omittedFindings":0,"refusals":[
+		  {"rule":"possible-rename","file":"schema.sql","line":3,
+		   "message":"the table public.new is added and public.old is dropped. If public.new is public.old renamed, keep its data: add the line below directly before public.new's CREATE TABLE",
+		   "lines":["-- zentoris:renamed from=public.old"]},
+		  {"rule":"unacknowledged-drop",
+		   "message":"the step drops table public.old; acknowledge that by replacing the schema's allowDrops with the line below (it counts only for this parent version)",
+		   "lines":["\"allowDrops\": {\"from\": \"sha256:ab\", \"objects\": [\"table public.old\"]}"]},
+		  {"rule":"not-expressible","message":"the compiled schema differs from the declared one: the diff engine cannot express the lines below; remove them",
+		   "lines":["- COMMENT ON TABLE public.t IS 'x';","+ COMMENT ON TABLE public.t IS 'y';"],"omittedLines":3},
+		  {"rule":"no-lines","message":"a finding without lines"}]}`)})
+	got := buf.String()
+	want := strings.Join([]string{
+		"schema rejected (declarative)",
+		"  refused schema.sql line 3 [possible-rename]: the table public.new is added and public.old is dropped. If public.new is public.old renamed, keep its data: add the line below directly before public.new's CREATE TABLE",
+		"      -- zentoris:renamed from=public.old",
+		"  refused [unacknowledged-drop]: the step drops table public.old; acknowledge that by replacing the schema's allowDrops with the line below (it counts only for this parent version)",
+		`      "allowDrops": {"from": "sha256:ab", "objects": ["table public.old"]}`,
+		"  refused [not-expressible]: the compiled schema differs from the declared one: the diff engine cannot express the lines below; remove them",
+		"      - COMMENT ON TABLE public.t IS 'x';",
+		"      + COMMENT ON TABLE public.t IS 'y';",
+		"      3 more lines left out of the report",
+		"  refused [no-lines]: a finding without lines",
+		"",
+	}, "\n")
+	if got != want {
+		t.Errorf("report =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// A file's finding indents its lines four past the finding, as a set-level one does.
+func TestPrintCompileReportIndentsAFilesFindingLines(t *testing.T) {
+	var buf bytes.Buffer
+	printCompileReport(&buf, &versionSchema{Status: "rejected", Report: json.RawMessage(
+		`{"accepted":false,"lint":[],"omittedFindings":0,"refusals":[],"files":[
+		  {"name":"0001.sql","refused":true,"destructive":false,"destructiveChanges":[],"hazards":[],"lint":[],
+		   "refusals":[{"rule":"r","message":"m","lines":["x\u001b[2J y"]}]}]}`)})
+	if want := "    refused [r]: m\n        x [2J y\n"; !strings.HasSuffix(buf.String(), want) {
+		t.Errorf("report =\n%q\nwant it to end with\n%q", buf.String(), want)
+	}
+}

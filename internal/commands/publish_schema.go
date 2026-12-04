@@ -75,6 +75,10 @@ type compileFinding struct {
 	Statement int    `json:"statement"`
 	Rule      string `json:"rule"`
 	Message   string `json:"message"`
+	// Lines go with a declarative refusal: the line its message tells the author to add, or the
+	// schema dump lines its message refers to. OmittedLines counts those the platform left out.
+	Lines        []string `json:"lines"`
+	OmittedLines int      `json:"omittedLines"`
 }
 
 // schemaWait is one publish's wait for its version's schema compile.
@@ -255,7 +259,7 @@ func sanitize(s string) string {
 
 // printCompileReport writes the readable compile report: every refusal, every flagged file and
 // every warning, each finding's message as the platform wrote it (a refusal's message carries
-// the fix, such as the line to add), with control characters blanked.
+// the fix) and then its lines, such as the line to add, with control characters blanked.
 func printCompileReport(w io.Writer, s *versionSchema) {
 	fmt.Fprintf(w, "schema %s", s.Status)
 	if s.Type != "" {
@@ -329,4 +333,12 @@ func printFinding(w io.Writer, label string, f compileFinding) {
 		loc = " " + strings.Join(where, " ")
 	}
 	fmt.Fprintf(w, "%s%s [%s]: %s\n", label, loc, sanitize(f.Rule), sanitize(f.Message))
+	// Each line on its own, unwrapped and indented four past the finding, so it can be copied as is.
+	indent := label[:len(label)-len(strings.TrimLeft(label, " "))] + "    "
+	for _, l := range f.Lines {
+		fmt.Fprintf(w, "%s%s\n", indent, sanitize(l))
+	}
+	if f.OmittedLines > 0 {
+		fmt.Fprintf(w, "%s%d more lines left out of the report\n", indent, f.OmittedLines)
+	}
 }
