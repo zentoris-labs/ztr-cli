@@ -289,6 +289,13 @@ ZENTORIS_DATABASE_URL='postgres://app:<password>@localhost:5432/app?sslmode=disa
   zentoris schema apply --dir db/migrations
 ```
 
+The example applies to a throwaway database on your own machine, so it turns TLS off with
+`sslmode=disable`. Without `sslmode` a connection uses libpq's default, `prefer`: it tries TLS
+without checking the server's certificate and silently falls back to an unencrypted connection.
+For any database that is not on your machine, add `sslmode=verify-full`, which requires TLS and
+checks that the certificate is valid for the host (add `sslrootcert=<CA file>` when the server's
+certificate is not signed by a CA your system trusts).
+
 `lint` prints the compile report - refusals, destructive changes, lock hazards and other
 warnings per file - and exits non-zero when the set is refused. `apply` applies the pending
 files in file-name order, each recorded in the ledger table `zentoris.schema_migrations` inside
@@ -314,7 +321,15 @@ A database that already has a schema but no ledger is refused unless you say whi
 holds: `--adopt-dbup-table public.app_schemaversions` takes over a DbUp journal, and
 `--baseline <file-name>` (a file name from `--dir`, not a path) records that file and every
 file before it as applied. `apply` needs a direct session to PostgreSQL, not a
-transaction-mode pooler.
+transaction-mode pooler. A database holds one ledger, so it takes one migration directory:
+two sets applied to the same database (or two declarative schemas on different namespaces) share
+the ledger and the run lock and would collide.
+
+A concurrent index statement in a `-- zentoris:txmode none` file (`CREATE INDEX CONCURRENTLY`,
+`REINDEX ... CONCURRENTLY`, `DROP INDEX CONCURRENTLY`) blocks no reads or writes, but it waits for
+every older transaction in the database - a long report or a backup too. It may wait up to ten
+minutes for each, where every other statement gives up a lock wait after three seconds and is
+retried; `apply` prints a progress line while it waits, and fails the file when a wait runs out.
 
 ## Building from source
 

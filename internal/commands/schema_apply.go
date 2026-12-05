@@ -34,7 +34,10 @@ func newSchemaApplyCmd() *cobra.Command {
 			"destructive ones included, without the flag.\n\n" +
 			"The database is a postgres:// URL from --database-url or " + databaseURLEnv + "; it is\n" +
 			"never printed. Fields the URL leaves out come from the PG* environment variables\n" +
-			"(PGUSER, PGPASSWORD, PGDATABASE, ...), as with any libpq client. A database that already\n" +
+			"(PGUSER, PGPASSWORD, PGDATABASE, ...), as with any libpq client. Without sslmode the URL\n" +
+			"means sslmode=prefer: TLS without a certificate check, and a silent fallback to an\n" +
+			"unencrypted connection. Use sslmode=verify-full for any database not on this machine;\n" +
+			"sslmode=disable suits only a local throwaway database. A database that already\n" +
 			"has a schema but no ledger is refused unless --adopt-dbup-table or --baseline says which\n" +
 			"files it already holds.",
 		Args: noArgs,

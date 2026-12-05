@@ -163,6 +163,12 @@
 // change either; a ledger write that finds its row, or any row the run expects, gone
 // fails the run.
 //
+// A database holds one schema: one versioned file set or one declarative schema. The
+// ledger, the one-row zentoris.schema_catalog of a declarative run and the advisory
+// lock's key are the same for every run on the database, so two file sets applied to it
+// would mix their files in one ledger, and two declarative schemas, even on different
+// Namespaces, would overwrite each other's baseline.
+//
 // A run holds one connection of the handle for its whole length, only for the session
 // advisory lock that keeps runs on one database apart. It polls for the lock without
 // waiting inside the server, so a waiting run holds no snapshot and no lock_timeout
