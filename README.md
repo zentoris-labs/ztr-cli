@@ -310,10 +310,16 @@ uses those.
 
 A pending file that deletes or may rewrite data is applied only with `--allow-destructive`: a
 `DROP TABLE`, `DROP SCHEMA`, `DROP MATERIALIZED VIEW`, `DROP SEQUENCE`, `DROP EXTENSION`,
-`DROP OWNED` or any `DROP ... CASCADE`, a `TRUNCATE`, a `DELETE` or `UPDATE` without `WHERE`, a
-dropped column, a column or composite-attribute type change, and a `DO` block, whose body is not
+`DROP OWNED` or any `DROP ... CASCADE` (`ALTER TABLE ... DROP CONSTRAINT ... CASCADE` included),
+a `TRUNCATE`, a `DELETE` or `UPDATE` without `WHERE` (also inside a `WITH`, a
+`CREATE TABLE ... AS`, an `EXPLAIN` or a `PREPARE`), a `MERGE` that updates or deletes, a dropped
+column, a column or composite-attribute type change, and a `DO` block, whose body is not
 checked. Without the flag the run ends
-`needs-approval`, names the file and exits non-zero. The run is all or nothing: the additive
+`needs-approval`, names the file and exits non-zero. The check reads each statement, not the code
+it calls, so some ways to lose data are not flagged: `CALL`, a `SELECT` of a function, an
+`UPDATE` or `DELETE` with a `WHERE` that matches every row, `INSERT ... ON CONFLICT DO UPDATE`,
+`ALTER SEQUENCE ... RESTART` or `setval`, `CREATE RULE` and `ALTER EXTENSION ... UPDATE`. Review
+those yourself. The run is all or nothing: the additive
 files before a destructive one are not applied either. An empty database is the exception and
 gets every file, destructive ones included, without the flag.
 

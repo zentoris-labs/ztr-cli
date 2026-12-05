@@ -95,7 +95,6 @@ var analyzeCases = []analyzeCase{
 		"SELECT * FROM t FOR UPDATE;\nSELECT * FROM t FOR NO KEY UPDATE;\n" +
 		"CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\nCREATE TRIGGER tu AFTER UPDATE OF c ON t FOR EACH ROW EXECUTE FUNCTION f();\n" +
 		"GRANT SELECT, UPDATE ON t TO r;\nREVOKE UPDATE ON t FROM r;\nCREATE POLICY p ON t FOR UPDATE USING (true);\n" +
-		"MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET c = s.c;\n" +
 		"CREATE RULE r AS ON UPDATE TO t DO INSTEAD (UPDATE u SET c = 1);\n" +
 		"CREATE FUNCTION g() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE t SET c = 1; END;\n" +
 		"ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (u) REFERENCES u (id) ON UPDATE CASCADE ON DELETE CASCADE NOT VALID;\n" +
@@ -103,7 +102,38 @@ var analyzeCases = []analyzeCase{
 	{name: "composite type attribute change", sql: "ALTER TYPE comp DROP ATTRIBUTE IF EXISTS a;\nALTER TYPE comp ALTER ATTRIBUTE b SET DATA TYPE bigint, ADD ATTRIBUTE c int;",
 		destructive: []string{ruleTypeAttribute, ruleTypeAttribute}},
 	{name: "composite type attribute added", sql: "ALTER TYPE comp ADD ATTRIBUTE c int;\nALTER TYPE comp RENAME ATTRIBUTE c TO d;"},
-	{name: "DROP CONSTRAINT ... CASCADE drops constraints, not data", sql: "ALTER TABLE t DROP CONSTRAINT k CASCADE;"},
+	{name: "DROP CONSTRAINT ... CASCADE drops what depends on the constraint", sql: "ALTER TABLE t DROP CONSTRAINT t_pkey CASCADE;\n" +
+		"ALTER TABLE ONLY t DROP CONSTRAINT IF EXISTS k CASCADE, ADD COLUMN c int;\nALTER DOMAIN d DROP CONSTRAINT c CASCADE;",
+		destructive: []string{ruleDropCascade, ruleDropCascade, ruleDropCascade}},
+	{name: "DROP CONSTRAINT without CASCADE", sql: "ALTER TABLE t DROP CONSTRAINT k RESTRICT;\nALTER DOMAIN d DROP CONSTRAINT IF EXISTS c;"},
+	{name: "a data-modifying WITH in a query that creates a table or view", sql: "CREATE TABLE x AS WITH u AS (UPDATE t SET c = 1 RETURNING id) SELECT * FROM u;\n" +
+		"CREATE UNLOGGED TABLE y (id) WITH (fillfactor = 70) AS WITH u AS (UPDATE t SET c = 1 RETURNING id) SELECT * FROM u;\n" +
+		"CREATE MATERIALIZED VIEW mv AS WITH u AS (UPDATE t SET c = 1 RETURNING id) SELECT * FROM u;\n" +
+		"WITH u AS (UPDATE t SET c = 1 RETURNING id) SELECT * INTO z FROM u;",
+		destructive: []string{ruleUpdateAll, ruleUpdateAll, ruleUpdateAll, ruleUpdateAll}},
+	{name: "a query that creates a table from rows it locks", sql: "CREATE TABLE x AS SELECT * FROM t FOR UPDATE;\nCREATE TABLE y AS WITH u AS (UPDATE t SET c = 1 WHERE id = 1 RETURNING id) SELECT * FROM u;"},
+	{name: "EXPLAIN of an UPDATE without WHERE", sql: "EXPLAIN ANALYZE UPDATE t SET c = 1;\nEXPLAIN (ANALYZE, BUFFERS) UPDATE t SET c = 1;\n" +
+		"EXPLAIN ANALYZE VERBOSE WITH x AS (SELECT 1) UPDATE t SET c = 2;\nEXPLAIN UPDATE t SET c = 3;",
+		destructive: []string{ruleUpdateAll, ruleUpdateAll, ruleUpdateAll, ruleUpdateAll}},
+	{name: "EXPLAIN of an UPDATE with WHERE", sql: "EXPLAIN ANALYZE UPDATE t SET c = 1 WHERE id = 1;"},
+	{name: "PREPARE of an UPDATE without WHERE", sql: "PREPARE p AS UPDATE t SET c = 1;\nPREPARE q (int, text) AS WITH x AS (SELECT 1) UPDATE t SET c = $1;",
+		destructive: []string{ruleUpdateAll, ruleUpdateAll}},
+	{name: "PREPARE of an UPDATE with WHERE", sql: "PREPARE p (int) AS UPDATE t SET c = 1 WHERE id = $1;\nPREPARE q AS SELECT 1;"},
+	{name: "UPDATE after a recursive WITH with SEARCH or CYCLE", sql: "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SEARCH DEPTH FIRST BY n SET ord UPDATE t SET c = 1;\n" +
+		"WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) CYCLE n SET is_cycle USING path UPDATE t SET c = 1;\n" +
+		"WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) CYCLE n SET is_cycle TO true DEFAULT false USING path UPDATE t SET c = 1;",
+		destructive: []string{ruleUpdateAll, ruleUpdateAll, ruleUpdateAll}},
+	{name: "UPDATE as a keyword after a WITH is not an UPDATE", sql: "WITH x AS (SELECT 1) SELECT * FROM t FOR UPDATE;\nWITH x AS (SELECT 1) SELECT * FROM t FOR NO KEY UPDATE OF t;\n" +
+		"WITH x AS (SELECT 1 AS id) INSERT INTO t SELECT id FROM x ON CONFLICT (id) DO UPDATE SET c = 1;\n" +
+		"WITH x AS (SELECT 1 AS id) UPDATE t SET c = 1 WHERE id IN (SELECT id FROM x);"},
+	{name: "MERGE that updates or deletes", sql: "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET c = s.c;\n" +
+		"MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.gone THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id);\n" +
+		"MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED BY SOURCE THEN DO NOTHING;\n" +
+		"WITH s AS (SELECT 1 AS id) MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE;\n" +
+		"EXPLAIN ANALYZE MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET c = 1;",
+		destructive: []string{ruleMergeChange, ruleMergeChange, ruleMergeChange, ruleMergeChange, ruleMergeChange}},
+	{name: "MERGE that only inserts", sql: "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id) WHEN MATCHED THEN DO NOTHING;\n" +
+		"CREATE FUNCTION g() RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE; END;"},
 	{name: "additive file", sql: "CREATE TABLE t (id int PRIMARY KEY);\nALTER TABLE t ADD COLUMN c text;"},
 
 	// Lock hazards.

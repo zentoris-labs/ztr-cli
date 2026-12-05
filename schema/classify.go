@@ -502,16 +502,26 @@ func destructive(toks []token) []finding {
 	if alterTypeAttribute(w) {
 		add(ruleTypeAttribute, "ALTER TYPE ... DROP ATTRIBUTE or ALTER ATTRIBUTE ... TYPE deletes or converts a composite type's attribute, in every table of that type with CASCADE")
 	}
+	const dropConstraintCascade = "DROP CONSTRAINT ... CASCADE also deletes every object that depends on the constraint, for example a view that groups by the primary key"
 	if _, actions, ok := alterTable(toks); ok {
 		for _, a := range actions {
 			if a.up(0) == "DROP" && a.up(1) != "CONSTRAINT" {
 				out = append(out, finding{ruleDropColumn, "ALTER TABLE ... DROP COLUMN deletes a column and its data"})
+			}
+			if a.seq(0, "DROP", "CONSTRAINT") && a.topLevel(2, "CASCADE") {
+				out = append(out, finding{ruleDropCascade, dropConstraintCascade})
 			}
 			if alterColumnType(a) {
 				out = append(out, finding{ruleColumnType,
 					"ALTER COLUMN ... TYPE may narrow the column or convert its values; the previous type is not visible to the check, so every type change counts as destructive"})
 			}
 		}
+	}
+	if w.seq(0, "ALTER", "DOMAIN") && w.topLevel(2, "DROP", "CONSTRAINT") && w.topLevel(2, "CASCADE") {
+		add(ruleDropCascade, dropConstraintCascade)
+	}
+	if mergeChanges(w) {
+		add(ruleMergeChange, "MERGE with an UPDATE or DELETE action, or with WHEN NOT MATCHED BY SOURCE, rewrites or deletes rows of its target whatever its join condition, so it counts as destructive")
 	}
 	if unqualifiedDelete(w) {
 		add(ruleDeleteAll, "DELETE without a WHERE clause deletes every row of a table")
@@ -546,26 +556,120 @@ func alterTypeAttribute(w words) bool {
 	return false
 }
 
-// unqualifiedUpdate reports whether an UPDATE command in the statement has no WHERE
-// clause at its own depth: the statement's own UPDATE, one in a WITH query, or the
-// UPDATE after a WITH. An UPDATE keyword anywhere else is not a command (FOR UPDATE, DO
-// UPDATE, ON UPDATE, OR UPDATE, GRANT ... UPDATE, THEN UPDATE), and a CREATE statement
-// (a rule, a function body) defines an UPDATE without running it.
-func unqualifiedUpdate(w words) bool {
-	if w.up(0) == "CREATE" {
+// definesCode reports a CREATE of an object whose body only defines statements to run
+// later (a rule, trigger, function, procedure or policy), never runs them.
+func definesCode(w words) bool {
+	if w.up(0) != "CREATE" {
 		return false
 	}
+	switch w.up(w.skip(1, "OR", "REPLACE", "CONSTRAINT", "EVENT")) {
+	case "RULE", "TRIGGER", "FUNCTION", "PROCEDURE", "POLICY":
+		return true
+	}
+	return false
+}
+
+// body returns the index where the statement's own command starts: after EXPLAIN and its
+// options (with or without ANALYZE), after PREPARE name [(types)] AS, and after the AS of
+// any other CREATE (the query of CREATE TABLE ... AS or CREATE MATERIALIZED VIEW). It
+// returns -1 for a CREATE that defines code (definesCode) or has no query.
+func body(w words) int {
+	if definesCode(w) {
+		return -1
+	}
+	i := 0
+	for i < len(w) {
+		switch w.up(i) {
+		case "EXPLAIN":
+			i++
+			if i < len(w) && w[i].kind == tokLParen {
+				i = w.skipParens(i)
+			} else {
+				i = w.skip(i, "ANALYZE", "ANALYSE", "VERBOSE")
+			}
+			continue
+		case "PREPARE":
+			_, j := w.name(i + 1)
+			if j = w.skipParens(j); w.up(j) == "AS" {
+				i = j + 1
+				continue
+			}
+		case "CREATE":
+			for j, depth := i+1, 0; j < len(w); j++ {
+				switch {
+				case w[j].kind == tokLParen:
+					depth++
+				case w[j].kind == tokRParen:
+					depth--
+				case depth == 0 && w.up(j) == "AS":
+					return j + 1
+				}
+			}
+			return -1
+		}
+		return i
+	}
+	return i
+}
+
+// unqualifiedUpdate reports whether an UPDATE command in the statement has no WHERE
+// clause at its own depth: the statement's own UPDATE (also after EXPLAIN or PREPARE ...
+// AS), one in a parenthesized query (a WITH query, COPY (...)), or one at the top level
+// of a WITH statement - after its queries and any SEARCH or CYCLE clause. An UPDATE
+// keyword anywhere else is not a command (FOR [NO KEY] UPDATE, DO UPDATE, ON UPDATE, OR
+// UPDATE, GRANT ... UPDATE, THEN UPDATE of a MERGE, which mergeChanges counts), and a
+// CREATE of a rule, trigger, function, procedure or policy defines an UPDATE without
+// running it.
+func unqualifiedUpdate(w words) bool {
+	b := body(w)
+	if b < 0 {
+		return false
+	}
+	depth := make([]int, len(w))
+	for i, d := 0, 0; i < len(w); i++ {
+		if w[i].kind == tokRParen {
+			d--
+		}
+		depth[i] = d
+		if w[i].kind == tokLParen {
+			d++
+		}
+	}
+	with := w.up(b) == "WITH"
 	command := func(i int) bool {
-		if w.up(i) != "UPDATE" {
+		if w.up(i) != "UPDATE" || i < b {
 			return false
 		}
-		if i == 0 {
+		if i == b || w[i-1].kind == tokLParen {
 			return true
 		}
-		prev := w[i-1].kind
-		return prev == tokLParen || (prev == tokRParen && w.up(0) == "WITH")
+		switch w.up(i - 1) {
+		case "FOR", "KEY", "DO", "THEN", "OR", "ON", "OF":
+			return false
+		}
+		return with && depth[i] == depth[b]
 	}
 	return unqualified(w, command)
+}
+
+// mergeChanges reports a MERGE (also after EXPLAIN, PREPARE ... AS or a WITH, or inside a
+// WITH query) that may change existing rows: it has a DELETE or THEN UPDATE action, or a
+// WHEN NOT MATCHED BY SOURCE clause. A MERGE that only inserts does not count. A CREATE of
+// a function or procedure defines a MERGE without running it.
+func mergeChanges(w words) bool {
+	if definesCode(w) {
+		return false
+	}
+	merge, changes := false, false
+	for i := range w {
+		switch {
+		case w.seq(i, "MERGE", "INTO"):
+			merge = true
+		case w.up(i) == "DELETE", w.seq(i, "THEN", "UPDATE"), w.seq(i, "BY", "SOURCE"):
+			changes = true
+		}
+	}
+	return merge && changes
 }
 
 // alterColumnType reports whether an ALTER TABLE action changes a column's type:

@@ -77,15 +77,26 @@
 // drop-column (ALTER TABLE ... DROP [COLUMN]), truncate, delete-without-where (a DELETE
 // with no WHERE at its own level, including inside a WITH), column-type-change,
 // drop-materialized-view, drop-sequence, drop-extension (its own tables go with it),
-// drop-database, drop-owned, drop-cascade (a DROP of any other object WITH CASCADE, which
-// drops what depends on it: each column of a dropped type or domain, for example),
-// update-without-where (an UPDATE command with no WHERE at its own level, in a WITH or
-// after one included), type-attribute-change (ALTER TYPE ... DROP ATTRIBUTE or ALTER
-// ATTRIBUTE ... TYPE) and do-block (a DO block: its body is not checked, so it counts). A
-// statement alone does not show a column's previous type, so whether a type change
-// narrows it cannot be decided; every ALTER COLUMN ... TYPE counts as destructive. A
-// statement that runs code defined elsewhere (CALL, a SELECT of a function) is not
-// classified by what that code does.
+// drop-database, drop-owned, drop-cascade (a DROP of any other object, or an ALTER TABLE
+// or ALTER DOMAIN ... DROP CONSTRAINT, WITH CASCADE, which drops what depends on it: each
+// column of a dropped type or domain, a view that groups by a dropped primary key),
+// update-without-where (an UPDATE command with no WHERE at its own level: in a WITH or
+// after one, in the query of CREATE TABLE ... AS or CREATE MATERIALIZED VIEW, after
+// EXPLAIN, with or without ANALYZE, and after PREPARE ... AS), merge-update-or-delete (a
+// MERGE with an UPDATE or DELETE action or WHEN NOT MATCHED BY SOURCE, whatever its join
+// condition), type-attribute-change (ALTER TYPE ... DROP ATTRIBUTE or ALTER ATTRIBUTE ...
+// TYPE) and do-block (a DO block: its body is not checked, so it counts). A DELETE after
+// EXPLAIN counts like the UPDATE. A statement alone does not show a column's previous
+// type, so whether a type change narrows it cannot be decided; every ALTER COLUMN ... TYPE
+// counts as destructive.
+//
+// The classification reads statements, not what they call, and it does not cover every
+// way to lose data. These are not classified: a statement that runs code defined
+// elsewhere (CALL, a SELECT of a function, EXECUTE of a statement prepared in another
+// file, a trigger an INSERT fires); an UPDATE or DELETE that has a WHERE clause, however
+// many rows it matches; INSERT ... ON CONFLICT DO UPDATE; ALTER SEQUENCE ... RESTART and
+// setval; CREATE RULE (a DO INSTEAD NOTHING rule makes later writes vanish); and ALTER
+// EXTENSION ... UPDATE, whose script is not visible. Review such statements yourself.
 //
 // Hazards - warnings for statements that hold a lock the application may wait on:
 // create-index-locks, drop-index-locks, reindex-locks (no CONCURRENTLY),

@@ -37,6 +37,7 @@ const (
 	ruleUpdateAll     = "update-without-where"
 	ruleTypeAttribute = "type-attribute-change"
 	ruleDoBlock       = "do-block"
+	ruleMergeChange   = "merge-update-or-delete"
 
 	// Hazards: the statement holds a lock that can block the application.
 	ruleIndexLocks          = "create-index-locks"
@@ -67,7 +68,7 @@ var allRules = []string{
 	ruleSessionSetting, ruleHeaderChar, ruleOrder, ruleChanged, ruleLimits,
 	ruleDropTable, ruleDropSchema, ruleDropColumn, ruleTruncate, ruleDeleteAll, ruleColumnType,
 	ruleDropCascade, ruleDropExtension, ruleDropOwned, ruleDropMatView, ruleDropSequence,
-	ruleDropDatabase, ruleUpdateAll, ruleTypeAttribute, ruleDoBlock,
+	ruleDropDatabase, ruleUpdateAll, ruleTypeAttribute, ruleDoBlock, ruleMergeChange,
 	ruleIndexLocks, ruleDropIndexLocks, ruleReindexLocks, ruleConstraintValidates,
 	ruleConstraintIndex, ruleTypeRewrite, ruleSetNotNull, ruleTableRewrite, ruleRefreshLocks,
 	ruleExplicitLock,
