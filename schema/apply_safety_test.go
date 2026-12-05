@@ -1017,3 +1017,24 @@ func TestApplySubMillisecondConcurrentLockTimeout(t *testing.T) {
 	default:
 	}
 }
+
+// After a concurrent index statement the run's short lock timeout is set again before the
+// runner's own SQL in the same session: a trigger on the ledger records the lock_timeout
+// each ledger write runs under.
+func TestApplyRestoresTheRunLockTimeoutAfterAConcurrentStatement(t *testing.T) {
+	d := newTestDB(t)
+	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
+	d.exec(`CREATE TABLE public.ledger_lock (step text, lock_timeout text)`)
+	d.exec(`CREATE FUNCTION public.record_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	INSERT INTO public.ledger_lock VALUES (NEW.name, pg_catalog.current_setting('lock_timeout'));
+	RETURN NEW;
+END $$`)
+	d.exec(`CREATE TRIGGER record_lock AFTER INSERT OR UPDATE ON zentoris.schema_migrations FOR EACH ROW EXECUTE FUNCTION public.record_lock()`)
+	set := files("001_t.sql", createT,
+		"002_i.sql", noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);\nREINDEX INDEX CONCURRENTLY t_a;\nDROP INDEX CONCURRENTLY IF EXISTS t_a;")
+	r := d.apply(ApplyInput{Files: set, ConcurrentLockTimeout: 30 * time.Second})
+	wantVerdict(t, r, VerdictApplied)
+	got := d.strings(`SELECT DISTINCT lock_timeout FROM public.ledger_lock WHERE step = '002_i.sql'`)
+	wantEqual(t, "lock_timeout of the ledger writes", got, []string{"200ms"})
+}
