@@ -715,8 +715,8 @@ func TestFilterError(t *testing.T) {
 		{"unknown code", &pgconn.PgError{Code: "ZZ999", Message: "x"}, RunError{SQLState: "ZZ999", File: "f.sql", Statement: 2}},
 		{"wrapped", fmt.Errorf("exec: %w", &pgconn.PgError{Code: "23503", Message: "fk"}), RunError{SQLState: "23503", Condition: "foreign_key_violation", File: "f.sql", Statement: 2}},
 		{"runner", fmt.Errorf("x: %w", runnerErrorf("own text")), RunError{File: "f.sql", Statement: 2, Message: "own text"}},
-		{"cancelled", fmt.Errorf("x: %w", context.Canceled), RunError{File: "f.sql", Statement: 2, Message: "the run was cancelled"}},
-		{"deadline", fmt.Errorf("x: %w", context.DeadlineExceeded), RunError{File: "f.sql", Statement: 2, Message: "the run's deadline passed"}},
+		{"cancelled", fmt.Errorf("x: %w", context.Canceled), RunError{File: "f.sql", Statement: 2, Message: "the run was cancelled", ctx: context.Canceled}},
+		{"deadline", fmt.Errorf("x: %w", context.DeadlineExceeded), RunError{File: "f.sql", Statement: 2, Message: "the run's deadline passed", ctx: context.DeadlineExceeded}},
 		{"other", errors.New("server said: rowprobevalue"), RunError{File: "f.sql", Statement: 2, Message: "the connection to the database failed"}},
 		{"other server", ErrOtherServer, RunError{File: "f.sql", Statement: 2, Code: CodeOtherServer, Message: otherServerMessage}},
 	}
@@ -748,4 +748,43 @@ func TestNoticeLine(t *testing.T) {
 	wantEqual(t, "server notice", noticeLine(&pgconn.Notice{Severity: "HINWEIS", SeverityUnlocalized: "NOTICE", Code: "00000", Message: "skipping"}, "f.sql", 1), "notice in f.sql statement 1: SQLSTATE 00000")
 	wantEqual(t, "warning", noticeLine(&pgconn.Notice{Severity: "WARNUNG", SeverityUnlocalized: "WARNING", Code: "01000", Message: "row", Detail: "row"}, "", 0), "warning: SQLSTATE 01000")
 	wantEqual(t, "no severity", noticeLine(&pgconn.Notice{Code: "00000"}, "f.sql", 0), "notice in f.sql: SQLSTATE 00000")
+}
+
+// A ledger row whose name is not a valid migration name (written by hand, holding a
+// double quote and a backslash) is only noted as missing from the set; the check that
+// every expected ledger row still exists quotes it like any other.
+func TestApplyLedgerNameWithQuoteAndBackslash(t *testing.T) {
+	d := newTestDB(t)
+	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
+	d.exec(`INSERT INTO zentoris.schema_migrations (name, checksum, kind, status, run_id) VALUES ($1, $2, 'versioned', 'applied', 'by-hand')`,
+		`000_a"b\c.sql`, Checksum([]byte("SELECT 1;")))
+	r := d.apply(ApplyInput{Files: files("001_t.sql", createT, "002_col.sql", "ALTER TABLE t ADD COLUMN c int;")})
+	wantVerdict(t, r, VerdictApplied)
+	wantEqual(t, "steps", stepNames(r.res.Steps), []string{"002_col.sql"})
+}
+
+// A cancelled or timed-out run's error matches the context's error with errors.Is; no
+// RunError unwraps to a driver or server error, whose text it never carries.
+func TestRunErrorMatchesTheContext(t *testing.T) {
+	cancelled := filterError(fmt.Errorf("x: %w", context.Canceled), "f.sql", 2)
+	deadline := filterError(fmt.Errorf("x: %w", context.DeadlineExceeded), "f.sql", 2)
+	server := filterError(&pgconn.PgError{Code: "57014", Message: "canceling statement due to user request"}, "f.sql", 2)
+	wantEqual(t, "cancelled is context.Canceled", errors.Is(cancelled, context.Canceled), true)
+	wantEqual(t, "deadline is context.DeadlineExceeded", errors.Is(deadline, context.DeadlineExceeded), true)
+	wantEqual(t, "cancelled is context.DeadlineExceeded", errors.Is(cancelled, context.DeadlineExceeded), false)
+	wantEqual(t, "server error is context.Canceled", errors.Is(server, context.Canceled), false)
+	var pgErr *pgconn.PgError
+	wantEqual(t, "server error unwraps to the server's", errors.As(server, &pgErr), false)
+	wantEqual(t, "cancelled is other server", errors.Is(cancelled, ErrOtherServer), false)
+}
+
+// Apply's returned error matches context.Canceled after the caller cancelled the run.
+func TestApplyCancelledRunErrorIsContextCanceled(t *testing.T) {
+	d := newTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res, err := Apply(ctx, d.db, ApplyInput{Files: files("001_t.sql", createT), Approval: ApproveAll})
+	if res.Verdict != VerdictFailed || !errors.Is(err, context.Canceled) {
+		t.Fatalf("verdict %q, error %v; want failed matching context.Canceled", res.Verdict, err)
+	}
 }

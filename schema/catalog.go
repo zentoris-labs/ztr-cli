@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // CatalogHashAlgorithm is the version of the canonical catalog hash HashCatalog computes.
@@ -127,7 +129,7 @@ type TxBeginner interface {
 func HashCatalog(ctx context.Context, db TxBeginner, namespaces []string) (CatalogHash, error) {
 	cat, err := readStableCatalog(ctx, db, namespaces)
 	if err != nil {
-		return CatalogHash{}, err
+		return CatalogHash{}, publicCatalogError(err)
 	}
 	return cat.hash(), nil
 }
@@ -144,9 +146,61 @@ type StoredCatalog map[string][][]*string
 func ReadCatalog(ctx context.Context, db TxBeginner, namespaces []string) (CatalogHash, StoredCatalog, error) {
 	cat, err := readStableCatalog(ctx, db, namespaces)
 	if err != nil {
-		return CatalogHash{}, nil, err
+		return CatalogHash{}, nil, publicCatalogError(err)
 	}
 	return cat.hash(), cat.stored(), nil
+}
+
+// catalogStepError is a catalog read's step that failed on an error of the driver or
+// the server. Inside the package it keeps that error (a run tells a lock timeout by it);
+// HashCatalog and ReadCatalog return it filtered (publicCatalogError).
+type catalogStepError struct {
+	step string
+	err  error
+}
+
+func (e *catalogStepError) Error() string {
+	return "schema: catalog hash: " + e.step + ": " + e.err.Error()
+}
+func (e *catalogStepError) Unwrap() error { return e.err }
+
+// catalogError is an error of HashCatalog or ReadCatalog from the driver or the server,
+// without its text: a server error keeps its SQLSTATE and condition name, any other
+// error is "the connection to the database failed", as Apply and Open report them. It
+// unwraps only to the context's error, when the context ended.
+type catalogError struct {
+	text string
+	ctx  error
+}
+
+func (e *catalogError) Error() string { return e.text }
+func (e *catalogError) Unwrap() error { return e.ctx }
+
+// publicCatalogError filters an error of a catalog read for HashCatalog and ReadCatalog;
+// the package's own errors (ErrInvalidNamespace, ErrUnsupportedServer,
+// ErrCatalogUnstable, an unreadable server version) pass unchanged.
+func publicCatalogError(err error) error {
+	var step *catalogStepError
+	if !errors.As(err, &step) {
+		return err
+	}
+	out := &catalogError{text: "the connection to the database failed"}
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.Is(err, context.Canceled):
+		out.ctx = context.Canceled
+		out.text = out.ctx.Error()
+	case errors.Is(err, context.DeadlineExceeded):
+		out.ctx = context.DeadlineExceeded
+		out.text = out.ctx.Error()
+	case errors.As(err, &pgErr):
+		out.text = "SQLSTATE " + pgErr.Code
+		if c := conditionNames[pgErr.Code]; c != "" {
+			out.text += " (" + c + ")"
+		}
+	}
+	out.text = "schema: catalog hash: " + step.step + ": " + out.text
+	return out
 }
 
 // readStableCatalog reads the catalog in read-only transactions until two reads in a
@@ -182,7 +236,7 @@ func readStableCatalog(ctx context.Context, db TxBeginner, namespaces []string) 
 func readCatalogOnce(ctx context.Context, db TxBeginner, ns []string) (*catalog, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return nil, fmt.Errorf("schema: catalog hash: begin: %w", err)
+		return nil, &catalogStepError{"begin", err}
 	}
 	defer func() { _ = tx.Rollback() }()
 	return readCatalog(ctx, sqlCatalogQuery(tx), ns)
@@ -262,26 +316,28 @@ func sqlCatalogQuery(tx interface {
 
 // catalogSettings fixes every setting that changes how the server renders a name,
 // expression or constant, for the rest of the transaction. pg_temp is named last so that
-// a temporary table can never shadow a catalog.
+// a temporary table can never shadow a catalog. Every call is schema-qualified: the
+// statement runs before search_path is fixed, on a caller's session for HashCatalog and
+// ReadCatalog.
 const catalogSettings = `SELECT
-	set_config('search_path', 'pg_catalog, pg_temp', true),
-	set_config('client_encoding', 'UTF8', true),
-	set_config('DateStyle', 'ISO, YMD', true),
-	set_config('IntervalStyle', 'postgres', true),
-	set_config('TimeZone', 'UTC', true),
-	set_config('extra_float_digits', '1', true),
-	set_config('bytea_output', 'hex', true),
-	set_config('quote_all_identifiers', 'off', true),
-	set_config('standard_conforming_strings', 'on', true),
-	set_config('lc_monetary', 'C', true),
-	set_config('lc_numeric', 'C', true)`
+	pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),
+	pg_catalog.set_config('client_encoding', 'UTF8', true),
+	pg_catalog.set_config('DateStyle', 'ISO, YMD', true),
+	pg_catalog.set_config('IntervalStyle', 'postgres', true),
+	pg_catalog.set_config('TimeZone', 'UTC', true),
+	pg_catalog.set_config('extra_float_digits', '1', true),
+	pg_catalog.set_config('bytea_output', 'hex', true),
+	pg_catalog.set_config('quote_all_identifiers', 'off', true),
+	pg_catalog.set_config('standard_conforming_strings', 'on', true),
+	pg_catalog.set_config('lc_monetary', 'C', true),
+	pg_catalog.set_config('lc_numeric', 'C', true)`
 
 // readCatalog reads the canonical rows of namespaces (already validated) inside the
 // transaction q runs in, whose settings it changes for the rest of that transaction.
 func readCatalog(ctx context.Context, q catalogQuery, namespaces []string) (*catalog, error) {
 	rows, err := q(ctx, `SELECT pg_catalog.current_setting('server_version_num')`, nil)
 	if err != nil {
-		return nil, fmt.Errorf("schema: catalog hash: read the server version: %w", err)
+		return nil, &catalogStepError{"read the server version", err}
 	}
 	version := 0
 	if len(rows) == 1 && len(rows[0]) == 1 {
@@ -295,7 +351,7 @@ func readCatalog(ctx context.Context, q catalogQuery, namespaces []string) (*cat
 		return nil, fmt.Errorf("%w: the server is version %d", ErrUnsupportedServer, version)
 	}
 	if _, err := q(ctx, catalogSettings, nil); err != nil {
-		return nil, fmt.Errorf("schema: catalog hash: fix the session settings: %w", err)
+		return nil, &catalogStepError{"fix the session settings", err}
 	}
 	cat := &catalog{major: major, rows: map[string][]catalogRow{}}
 	for _, cq := range catalogQueries {
@@ -304,7 +360,7 @@ func readCatalog(ctx context.Context, q catalogQuery, namespaces []string) (*cat
 		}
 		got, err := q(ctx, catalogCTEs+cq.query, namespaces)
 		if err != nil {
-			return nil, fmt.Errorf("schema: catalog hash: read %s: %w", cq.category, err)
+			return nil, &catalogStepError{"read " + cq.category, err}
 		}
 		if len(got) > 0 {
 			cat.rows[cq.category] = got

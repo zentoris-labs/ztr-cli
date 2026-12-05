@@ -235,12 +235,10 @@ func (r *runner) checkLedger(ctx context.Context, file string) error {
 		}
 	}
 	names = append(names, file)
-	quoted := make([]string, len(names))
-	for i, n := range names {
-		quoted[i] = `"` + n + `"` // names are valid migration names: no quote or backslash
-	}
+	// The names read back from the ledger need not be valid migration names: textArray
+	// escapes a quote or backslash.
 	rows, err := r.query(ctx, `SELECT pg_catalog.count(*) FROM zentoris.schema_migrations WHERE name = ANY ($1::pg_catalog.text[])`,
-		"{"+strings.Join(quoted, ",")+"}")
+		textArray(names))
 	if err != nil {
 		return err
 	}

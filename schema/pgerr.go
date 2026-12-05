@@ -55,7 +55,16 @@ type RunError struct {
 	// Fix is a statement that removes the cause of a refusal, when there is one: for a
 	// global default privilege, the ALTER DEFAULT PRIVILEGES to run as its role.
 	Fix string `json:"fix,omitempty"`
+
+	// ctx is context.Canceled or context.DeadlineExceeded when the run's context ended
+	// it, else nil; Unwrap returns it.
+	ctx error
 }
+
+// Unwrap returns context.Canceled or context.DeadlineExceeded when the run's context
+// ended the run, so errors.Is matches them; for any other error it returns nil. It never
+// returns a driver or server error, whose text a RunError does not carry.
+func (e RunError) Unwrap() error { return e.ctx }
 
 // Is reports whether e is the error target names: ErrOtherServer matches an error whose
 // Code is CodeOtherServer.
@@ -220,9 +229,9 @@ func filterError(err error, file string, statement int) RunError {
 	var catalogLock *catalogLockError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		re.Message = "the run's deadline passed"
+		re.Message, re.ctx = "the run's deadline passed", context.DeadlineExceeded
 	case errors.Is(err, context.Canceled):
-		re.Message = "the run was cancelled"
+		re.Message, re.ctx = "the run was cancelled", context.Canceled
 	case errors.Is(err, ErrOtherServer):
 		re.Code, re.Message = CodeOtherServer, otherServerMessage
 	case errors.As(err, &refused):

@@ -6,11 +6,14 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	neturl "net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // catalogEnv is a server-wide setup for the catalog hash tests: a login role standing in
@@ -756,5 +759,67 @@ func TestHashCatalogConcurrentDDL(t *testing.T) {
 	catalogReadHook = nil
 	if got != before {
 		t.Fatalf("HashCatalog under concurrent DDL = %s, want the settled state %s", got.Digest, before.Digest)
+	}
+}
+
+// A function named set_config in a schema the session searches before pg_catalog cannot
+// take over the statement that fixes the read's settings.
+func TestHashCatalogSearchPathCannotShadowSetConfig(t *testing.T) {
+	e := newCatalogEnv(t)
+	owned, _ := e.ownedDB()
+	mustExec(t, owned, "CREATE TABLE note (body text)")
+	mustExec(t, owned, "CREATE SCHEMA shadow")
+	mustExec(t, owned, "CREATE FUNCTION shadow.set_config(text, text, boolean) RETURNS text LANGUAGE sql AS 'SELECT (1 / 0)::text'")
+	want := mustHash(t, owned, nil)
+	conn, err := owned.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("Conn: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	mustExec(t, conn, "SET search_path = shadow, pg_catalog")
+	if got := mustHash(t, conn, nil); got != want {
+		t.Fatalf("a shadowing set_config changed the hash: %s != %s", got.Digest, want.Digest)
+	}
+}
+
+// failingBeginner fails every BeginTx with err.
+type failingBeginner struct{ err error }
+
+func (f failingBeginner) BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error) { return nil, f.err }
+
+// HashCatalog and ReadCatalog report a server error by its SQLSTATE and condition, and
+// any other driver error without its text, as Apply and Open do: the text can carry
+// names and values. A cancelled context still matches with errors.Is.
+func TestCatalogErrorsCarryNoServerText(t *testing.T) {
+	server := &pgconn.PgError{Severity: "ERROR", Code: "42501", Message: "permission denied for table secret_payroll"}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		want    string
+		wantCtx error
+	}{
+		{"server error", server, "schema: catalog hash: begin: SQLSTATE 42501 (insufficient_privilege)", nil},
+		{"driver error", errors.New("dial tcp 10.1.2.3:5432: secret-host refused"), "schema: catalog hash: begin: the connection to the database failed", nil},
+		{"cancelled", fmt.Errorf("pgx: %w", context.Canceled), "schema: catalog hash: begin: context canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := HashCatalog(context.Background(), failingBeginner{tc.err}, nil)
+			_, _, err2 := ReadCatalog(context.Background(), failingBeginner{tc.err}, nil)
+			for _, e := range []error{err, err2} {
+				if e == nil || e.Error() != tc.want {
+					t.Fatalf("error = %v, want %q", e, tc.want)
+				}
+				var pgErr *pgconn.PgError
+				if errors.As(e, &pgErr) {
+					t.Fatalf("error %v unwraps to the server error", e)
+				}
+				if tc.wantCtx != nil && !errors.Is(e, tc.wantCtx) {
+					t.Fatalf("error %v does not match %v", e, tc.wantCtx)
+				}
+			}
+		})
+	}
+	if _, err := HashCatalog(context.Background(), failingBeginner{server}, []string{"pg_x"}); !errors.Is(err, ErrInvalidNamespace) {
+		t.Fatalf("error = %v, want ErrInvalidNamespace", err)
 	}
 }
