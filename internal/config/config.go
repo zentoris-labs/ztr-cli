@@ -13,9 +13,11 @@ import (
 	"time"
 )
 
-// defaultDomain is the only hardcoded host: the hosted Zentoris platform every user reaches by
+// DefaultDomain is the only hardcoded host: the hosted Zentoris platform every user reaches by
 // default. Any other deployment is selected by passing its full base domain (see Domain), so no
 // non-public environment names live in this repository.
+const DefaultDomain = defaultDomain
+
 const defaultDomain = "zentoris.com"
 
 // Config is the single settings struct threaded through the command tree.
@@ -93,14 +95,15 @@ func (c *Config) deriveFromDomain(explicitInsecure bool) {
 }
 
 // validateDomain rejects a --domain / ZENTORIS_DOMAIN value that is not a bare host, so the error
-// is reported at config time instead of producing a silently malformed URL later.
+// is reported at config time instead of producing a silently malformed URL later. The error does
+// not quote the value: a URL swapped into it can carry a password.
 func validateDomain(domain string) error {
 	d := strings.TrimSpace(domain)
 	if d == "" {
 		return fmt.Errorf("domain must not be empty")
 	}
 	if strings.ContainsAny(d, "/: ") {
-		return fmt.Errorf("invalid domain %q: pass a bare host like %s, not a URL or host:port", domain, defaultDomain)
+		return fmt.Errorf("invalid domain: pass a bare host like %s, not a URL or host:port", defaultDomain)
 	}
 	return nil
 }

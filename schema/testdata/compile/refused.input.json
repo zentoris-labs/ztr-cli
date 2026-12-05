@@ -1,0 +1,14 @@
+{
+  "files": {
+    "001_init.sql": "-- Create the accounts table.\nCREATE TABLE accounts (\n  id bigint PRIMARY KEY,\n  email text NOT NULL\n);\n-- edited after publishing\n",
+    "002_accounts_email.sql": "-- zentoris:txmode none\n-- Built CONCURRENTLY so writes continue.\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS accounts_email ON accounts (email);\n",
+    "002a_late.sql": "ALTER TABLE accounts ADD COLUMN name text;\n",
+    "004_index.sql": "-- Needs its own file: CREATE INDEX CONCURRENTLY cannot run in a transaction.\nCREATE INDEX CONCURRENTLY accounts_name ON accounts (name);\n",
+    "005_cleanup.sql": "DROP TABLE legacy;\nDELETE FROM accounts;\n"
+  },
+  "parentFileDigests": {
+    "001_init.sql": "sha256:6c35aa9da88bf6eb4d0d93fe88fffbde959f2782cf31718f135c05b3b391780d",
+    "002_accounts_email.sql": "sha256:da97d302144814b309509919a07cb98f8a41992ca04bca1f474478101def9083",
+    "003_legacy.sql": "sha256:49ad848cdfe640b6ba23309ed5c46f3727822e33812b9fe43894735d5c642941"
+  }
+}

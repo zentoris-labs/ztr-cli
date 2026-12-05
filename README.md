@@ -137,6 +137,7 @@ environment variable. Flags win over environment, which wins over the defaults.
 | Profile  | `--profile`    | `ZENTORIS_PROFILE` | `default`                        |
 | Token    | `--token`      | `ZENTORIS_TOKEN`   | (unset)                          |
 | Skip TLS | `--insecure`   | -                  | `false`                          |
+| Database | `--database-url` (`schema apply`) | `ZENTORIS_DATABASE_URL` | (unset) |
 
 The API and auth endpoints are derived from the base domain as `main.api.<domain>` and
 `auth.api.<domain>` - `--domain` is the single knob that points the CLI at a deployment,
@@ -175,6 +176,10 @@ zentoris
     list    --org <organization-id>
     get     <service-id>
     publish --file <definition> --service-id <service-id> [--var KEY=VALUE ...] [--track v1] [--dry-run]
+  schema
+    lint    --dir <migrations-dir>
+    apply   --dir <migrations-dir> [--database-url <postgres-url>] [--allow-destructive]
+            [--adopt-dbup-table <schema.table> | --baseline <file-name>]
   version
 ```
 
@@ -236,6 +241,105 @@ source of its own), regular files only (a symlink is not followed), and other fi
 are skipped rather than rejected. `--dry-run` lists what each component would publish, without a
 single request.
 
+### Schema migrations as files
+
+A database component's `schema` can likewise name a directory of SQL files instead of carrying them
+as a `files` map:
+
+```jsonc
+{ "id": "db", "kind": "database",
+  "schema": { "type": "versioned", "dir": "../services/my-api/db/migrations" } }
+```
+
+At publish time the `.sql` files in that directory are read and sent as `schema.files` (file name ->
+contents); `dir` never leaves your machine and every other `schema` field is sent as written. The
+read is flat and skips files that do not end in `.sql`. An entry that looks like a migration but
+cannot be published as one is refused rather than skipped, so no migration is silently left out: a
+name ending in `.SQL` or another letter case, a name starting with a dot (such as `._0001.sql`), a
+`.sql` entry that is not a regular file (a symlink or a directory), and a file that is not valid
+UTF-8 or contains a NUL byte. Unlike an inline source, this directory may sit above
+the definition file, but only inside the git work tree that holds it - the path is checked after
+symlinks are resolved. Outside a git work tree it must sit beneath the definition file. The limits
+are 2000 files, 2 MiB per file and 8 MiB in total.
+
+The platform compiles a published version's schema, and `service publish` waits for that compile
+(at most 10 minutes). It prints the compile report on stderr - refusals, files flagged as
+destructive, lock hazards and warnings, each with the fix the platform suggests, such as the line to
+add - and adds the outcome (`schema.status`, `schema.report`) to its JSON result. It exits non-zero
+when the schema was rejected, when the wait ran out, and when the result could not be read; the
+version is already published in each case, so publishing again adds a new version rather than
+retrying this one. Read failures that pass (the network, a 5xx, a 429) are retried within the wait,
+and an interrupt (Ctrl-C) stops the wait but still prints the result. Reading the compile result
+needs the `main:services:read` scope; when the publish already reported the schema as ready, a
+report that cannot be read is only a warning and the exit status is 0.
+
+The JSON result is printed on failure too, so the published version's id is never lost - which
+means a pipeline must not take a printed result for success. Check the exit status (with
+`set -o pipefail` when piping the output, e.g. into `jq`) or check that `.schema.status` is
+`"ready"`.
+
+### Checking and applying migrations locally
+
+`schema lint` and `schema apply` work on the same kind of directory, with no login and no API
+call - the code is the exported `schema` package (`github.com/zentoris-labs/ztr-cli/schema`):
+
+```bash
+zentoris schema lint --dir db/migrations
+ZENTORIS_DATABASE_URL='postgres://app:<password>@localhost:5432/app?sslmode=disable' \
+  zentoris schema apply --dir db/migrations
+```
+
+The example applies to a throwaway database on your own machine, so it turns TLS off with
+`sslmode=disable`. Without `sslmode` a connection uses libpq's default, `prefer`: it tries TLS
+without checking the server's certificate and silently falls back to an unencrypted connection.
+For any database that is not on your machine, add `sslmode=verify-full`, which requires TLS and
+checks that the certificate is valid for the host (add `sslrootcert=<CA file>` when the server's
+certificate is not signed by a CA your system trusts).
+
+`lint` prints the compile report - refusals, destructive changes, lock hazards and other
+warnings per file - and exits non-zero when the set is refused. `apply` applies the pending
+files in file-name order, each recorded in the ledger table `zentoris.schema_migrations` inside
+the database, so a second run applies nothing; it prints the run's result and exits non-zero
+unless the verdict is `applied` or `up-to-date`. A file runs in one transaction unless its first
+lines say `-- zentoris:txmode none`. Both commands refuse a `--dir` holding no `*.sql` file.
+
+The database URL (`--database-url` or `ZENTORIS_DATABASE_URL`) is never printed. Fields it
+leaves out come from the standard `PG*` environment variables, as with any libpq client:
+`--database-url postgres://localhost:5432` with `PGUSER`, `PGPASSWORD` and `PGDATABASE` set
+uses those.
+
+A pending file that deletes or may rewrite data is applied only with `--allow-destructive`: a
+`DROP TABLE`, `DROP SCHEMA`, `DROP MATERIALIZED VIEW`, `DROP SEQUENCE`, `DROP EXTENSION`,
+`DROP OWNED` or any `DROP ... CASCADE` (`ALTER TABLE ... DROP CONSTRAINT ... CASCADE` included),
+a `TRUNCATE`, a `DELETE` or `UPDATE` without `WHERE` (also inside a `WITH`, a
+`CREATE TABLE ... AS`, an `EXPLAIN` or a `PREPARE`), a `MERGE` that updates or deletes, a dropped
+column, a column or composite-attribute type change, and a `DO` block, whose body is not
+checked. Without the flag the run ends
+`needs-approval`, names the file and exits non-zero. The check reads each statement, not the code
+it calls, so some ways to lose data are not flagged: `CALL`, a `SELECT` of a function, an
+`UPDATE` or `DELETE` with a `WHERE` that matches every row, `INSERT ... ON CONFLICT DO UPDATE`,
+`ALTER SEQUENCE ... RESTART` or `setval`, `CREATE RULE` and `ALTER EXTENSION ... UPDATE`. Review
+those yourself. The run is all or nothing: the additive
+files before a destructive one are not applied either. An empty database is the exception and
+gets every file, destructive ones included, without the flag.
+
+A database that already has a schema but no ledger is refused unless you say which files it
+holds: `--adopt-dbup-table public.app_schemaversions` takes over a DbUp journal, and
+`--baseline <file-name>` (a file name from `--dir`, not a path) records that file and every
+file before it as applied. `apply` needs a direct session to PostgreSQL, not a
+transaction-mode pooler. A database holds one ledger, so it takes one migration directory:
+two sets applied to the same database (or two declarative schemas on different namespaces) share
+the ledger and the run lock and would collide.
+
+A concurrent index statement in a `-- zentoris:txmode none` file (`CREATE INDEX CONCURRENTLY`,
+`REINDEX ... CONCURRENTLY`, `DROP INDEX CONCURRENTLY`) blocks no reads or writes, but it waits for
+every older transaction in the database - a long report or a backup too. It may wait up to ten
+minutes for each, where every other statement gives up a lock wait after three seconds and is
+retried; `apply` prints a progress line while it waits, and fails the file when a wait runs out
+(a backup that runs longer than ten minutes fails it). One statement may wait several times - for
+the table's writers, before it validates the index, and once for each older transaction in turn -
+so its total time has no fixed bound; interrupt `apply` to stop it.
+
 ## Building from source
 
 ```bash
@@ -255,7 +359,7 @@ go test ./...
 
 ## Status
 
-`auth` (all four sources) and `service` (list / get / publish) are usable. **`service publish` changed shape in
+`auth` (all four sources), `service` (list / get / publish) and `schema` (lint / apply) are usable. **`service publish` changed shape in
 v0.5.0**: it publishes one service per call, taking `--service-id` where it used to take a
 multi-service catalog file and `--org`. A pre-v0.5.0 invocation fails on the unknown flag rather
 than doing something unexpected. An expired login is

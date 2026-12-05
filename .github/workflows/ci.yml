@@ -12,6 +12,21 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # A throwaway PostgreSQL for the schema package's integration tests (see
+    # docs/decisions/0005-exported-schema-package.md). The password is a fake placeholder:
+    # the database lives only as long as this job and is reachable only from it.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test-secret-not-real
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,10 +50,48 @@ jobs:
         run: go vet ./...
 
       - name: test
+        env:
+          ZENTORIS_TEST_DATABASE_URL: postgres://postgres:test-secret-not-real@localhost:5432/postgres?sslmode=disable
         run: go test -race ./...
 
       - name: build
         run: go build ./cmd/zentoris
+
+      # Neither a schema diff engine nor the pgx v4 driver may enter this module: not in
+      # go.mod, not in the module graph, not in the built binary.
+      - name: forbidden modules
+        run: scripts/check-forbidden-modules.sh
+
+  # The oldest supported PostgreSQL major. `build` covers the newest; a separate job keeps
+  # `build`'s check name stable.
+  test-postgres-14:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_PASSWORD: test-secret-not-real
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.26"
+          check-latest: true
+
+      - name: test
+        env:
+          ZENTORIS_TEST_DATABASE_URL: postgres://postgres:test-secret-not-real@localhost:5432/postgres?sslmode=disable
+        run: go test -race ./...
 
   vuln:
     runs-on: ubuntu-latest

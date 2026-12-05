@@ -1,11 +1,14 @@
 package commands
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -19,6 +22,18 @@ type publishedVersion struct {
 	Track         string `json:"track"`
 	VersionID     string `json:"versionId"`
 	VersionNumber int    `json:"versionNumber"`
+	// Schema is where the version's schema compile ended, with its report; absent when the
+	// version declares no schema.
+	Schema *publishedSchema `json:"schema,omitempty"`
+}
+
+// publishedSchema is the compile outcome in the JSON result. The steps' SQL is left out: it is
+// the published files again.
+type publishedSchema struct {
+	Status string          `json:"status"`
+	Type   string          `json:"type,omitempty"`
+	Hash   string          `json:"hash,omitempty"`
+	Report json.RawMessage `json:"report,omitempty"`
 }
 
 func newServicePublishCmd(d *deps) *cobra.Command {
@@ -43,6 +58,11 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			"directory (.tf, .tfvars, .tf.json, .tfvars.json) is read and published as its contents.\n" +
 			"Nothing on disk is published that the directory does not hold - no subdirectory is descended\n" +
 			"into and no symlink followed.\n\n" +
+			"A component's `schema` may likewise give a `dir` instead of `files`: the .sql files in that\n" +
+			"directory are read and published as `files`. That directory may sit above this file, but\n" +
+			"only inside the git work tree holding it (with symlinks resolved); outside a work tree it\n" +
+			"must sit beneath this file. An entry that looks like a migration but cannot be one - a name\n" +
+			"ending in .SQL, a dot-name, a symlink or directory named *.sql, a NUL byte - is refused.\n\n" +
 			"Container images are resolved to digests first, because publish itself is network-free and\n" +
 			"only validates that every image is pinned. The ${...} form stays in the image reference and\n" +
 			"the digest is stamped beside it, so both what was written and what it locked to are kept.\n" +
@@ -51,8 +71,18 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			"reports none.\n\n" +
 			"Publish one service per call. Several services are several calls, independent of each\n" +
 			"other, so one failing leaves the rest untouched.\n\n" +
+			"A version with a managed schema is compiled by the platform after it is published. publish\n" +
+			"waits for that compile (at most 10 minutes), prints its report on stderr - refusals, files\n" +
+			"flagged as destructive, lock hazards and warnings, each with the fix the platform suggests -\n" +
+			"and adds the outcome to its JSON result. It exits non-zero when the schema was rejected,\n" +
+			"when the wait ran out, and when the result could not be read; in each case the version is\n" +
+			"already published, so publishing again adds another version rather than retrying this one.\n" +
+			"The JSON result is printed on failure too, so the version id is never lost: a pipeline must\n" +
+			"check the exit status (set -o pipefail when piping it) or that .schema.status is \"ready\".\n" +
+			"A version published as ready whose report cannot be read exits 0 with a warning. Reading\n" +
+			"the compile result needs the main:services:read scope.\n\n" +
 			"Authenticates with any configured credential source (see `zentoris auth status`).",
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			if file == "" {
 				return fmt.Errorf("--file is required")
@@ -66,7 +96,7 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			}
 			raw, err := os.ReadFile(file)
 			if err != nil {
-				return err
+				return pathError("--file", file, err)
 			}
 			svc, err := catalog.Parse(raw)
 			if err != nil {
@@ -88,7 +118,7 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 				fmt.Fprintf(out, "  publish %s -> POST /services/%s/versions (track %s)\n",
 					svc.Name, serviceID, track)
 				for _, source := range inlined {
-					fmt.Fprintf(out, "  inlined %s from %s\n", source.Component, source.Dir)
+					fmt.Fprintf(out, "  inlined %s from %s\n", source.label(), source.Dir)
 					for _, f := range source.Files {
 						fmt.Fprintf(out, "    %s (%d bytes)\n", f.Name, f.Bytes)
 					}
@@ -98,11 +128,17 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 				return nil
 			}
 
-			ctx := c.Context()
+			// A signal while publish waits for the schema compile still prints the published
+			// version; once the first one has landed the handler is dropped, so a second one
+			// kills the process.
+			ctx, stop := signal.NotifyContext(c.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			go func() { <-ctx.Done(); stop() }()
 			progress := c.ErrOrStderr()
 
 			for _, source := range inlined {
-				fmt.Fprintf(progress, "inlined %s from %s (%d files)\n", source.Component, source.Dir, len(source.Files))
+				fmt.Fprintf(progress, "inlined %s from %s (%d files, %d bytes)\n",
+					source.label(), source.Dir, len(source.Files), source.bytes())
 			}
 			for _, image := range definition.UnpinnedImages() {
 				resolved, err := resolveImage(ctx, d, serviceID, image.Image, vars)
@@ -130,20 +166,67 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 				ID            string `json:"id"`
 				Track         string `json:"track"`
 				VersionNumber int    `json:"versionNumber"`
+				SchemaStatus  string `json:"schemaStatus"`
 			}
 			path := "/services/" + url.PathEscape(serviceID) + "/versions"
 			if err := d.api.Do(ctx, http.MethodPost, path, body, "", &out); err != nil {
 				return fmt.Errorf("publish %q: %w", svc.Name, err)
 			}
-			fmt.Fprintf(progress, "published %s %s-%d\n", svc.Name, out.Track, out.VersionNumber)
+			fmt.Fprintf(progress, "published %s %s-%d (version %s)\n", svc.Name, out.Track, out.VersionNumber, out.ID)
 
-			return render(c, publishedVersion{
+			result := publishedVersion{
 				Service:       svc.Name,
 				ServiceID:     serviceID,
 				Track:         out.Track,
 				VersionID:     out.ID,
 				VersionNumber: out.VersionNumber,
-			})
+			}
+			// No schema status: the version declares no schema (or the platform predates schemas),
+			// and there is nothing to wait for.
+			if out.SchemaStatus == "" {
+				return renderSchema(c, result)
+			}
+			wait := schemaWait{d: d, progress: progress, serviceID: serviceID, versionID: out.ID, postStatus: out.SchemaStatus}
+			compiled, err := wait.wait(ctx)
+			switch {
+			case err != nil && ctx.Err() == nil && out.SchemaStatus == schemaReady:
+				// The publish already said ready; only the report is missing.
+				fmt.Fprintf(progress, "warning: the schema is ready, but its compile report could not be read: %v\n", err)
+				result.Schema = &publishedSchema{Status: schemaReady}
+				return renderSchema(c, result)
+			case err != nil && ctx.Err() == nil && out.SchemaStatus == schemaRejected:
+				result.Schema = &publishedSchema{Status: schemaRejected}
+				if rerr := renderSchema(c, result); rerr != nil {
+					return rerr
+				}
+				return fmt.Errorf("%w; its compile report could not be read: %w", errSchemaRejected, err)
+			case err != nil:
+				// The version exists either way: print its id for the pipeline before failing.
+				result.Schema = &publishedSchema{Status: out.SchemaStatus}
+				if rerr := renderSchema(c, result); rerr != nil {
+					return rerr
+				}
+				return err
+			}
+			printCompileReport(progress, compiled)
+			result.Schema = &publishedSchema{
+				Status: compiled.Status,
+				Type:   compiled.Type,
+				Hash:   compiled.Hash,
+			}
+			if string(compiled.Report) != "null" {
+				result.Schema.Report = compiled.Report
+			}
+			if err := renderSchema(c, result); err != nil {
+				return err
+			}
+			if compiled.Status == schemaRejected {
+				if result.Schema.Report == nil {
+					return fmt.Errorf("%w; the platform gave no compile report", errSchemaRejected)
+				}
+				return fmt.Errorf("%w; see the report above", errSchemaRejected)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVarP(&file, "file", "f", "", "definition file to publish (required)")
@@ -160,10 +243,27 @@ type inlinedSource struct {
 	Component string
 	Dir       string
 	Files     []catalog.InlinedFile
+	Schema    bool // a component's schema files, rather than its OpenTofu source
 }
 
-// inlineSources reads every inline tool source that names a directory and replaces it with the file
-// contents the platform stores. It runs before the image pass and before the dry-run report, because
+// label names what was inlined: an OpenTofu source by its component, a schema as that component's.
+func (s inlinedSource) label() string {
+	if s.Schema {
+		return "schema of " + s.Component
+	}
+	return s.Component
+}
+
+func (s inlinedSource) bytes() int {
+	n := 0
+	for _, f := range s.Files {
+		n += f.Bytes
+	}
+	return n
+}
+
+// inlineSources reads every inline tool source and component schema that names a directory and
+// replaces it with the file contents the platform stores. It runs before the image pass and before the dry-run report, because
 // it needs no network and a definition that cannot be assembled locally is not worth resolving
 // images for.
 func inlineSources(definition *catalog.Definition, baseDir string) ([]inlinedSource, error) {
@@ -178,6 +278,17 @@ func inlineSources(definition *catalog.Definition, baseDir string) ([]inlinedSou
 			return nil, fmt.Errorf("component %q: %w", dir.Component, err)
 		}
 		out = append(out, inlinedSource{Component: dir.Component, Dir: dir.Dir, Files: files})
+	}
+	schemas, err := definition.SchemaDirs()
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range schemas {
+		files, err := dir.Expand(baseDir)
+		if err != nil {
+			return nil, fmt.Errorf("component %q schema: %w", dir.Component, err)
+		}
+		out = append(out, inlinedSource{Component: dir.Component, Dir: dir.Dir, Files: files, Schema: true})
 	}
 	return out, nil
 }
