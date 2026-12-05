@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -24,18 +25,28 @@ func noArgs(c *cobra.Command, args []string) error {
 
 // flagError replaces a flag parse error, which quotes the offending token or value (a
 // mistyped --database-url=<url> included), with one that quotes no value. A flag the
-// command defines is named; an unknown flag is not, since its name may be the leaked text.
+// command defines is named. An unknown long flag is named - its name only, never a
+// "=value", which pflag does not keep - when the name has the shape of a flag name
+// (flagNamePattern): anything else may be leaked text. An unknown shorthand is never
+// named, since pflag reports its whole group, which may be text.
 func flagError(c *cobra.Command, err error) error {
 	var required *pflag.ValueRequiredError
 	var invalid *pflag.InvalidValueError
+	var unknown *pflag.NotExistError
 	switch {
 	case errors.As(err, &required):
 		return fmt.Errorf("%s: flag --%s needs a value; see --help", c.CommandPath(), required.GetFlag().Name)
 	case errors.As(err, &invalid):
 		return fmt.Errorf("%s: invalid value for flag --%s; see --help", c.CommandPath(), invalid.GetFlag().Name)
+	case errors.As(err, &unknown) && unknown.GetSpecifiedShortnames() == "" && len(unknown.GetSpecifiedName()) <= 40 && flagNamePattern.MatchString(unknown.GetSpecifiedName()):
+		return fmt.Errorf("%s: unknown flag --%s; see --help", c.CommandPath(), unknown.GetSpecifiedName())
 	}
 	return fmt.Errorf("%s: invalid flag; see --help", c.CommandPath())
 }
+
+// flagNamePattern is the shape of a flag name an error may repeat: lower-case words of
+// letters and digits joined by single dashes, at most 40 characters.
+var flagNamePattern = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
 
 // pathError reports a failure to read the path given in flag (for example "--file")
 // without quoting the path: a value meant for another flag, a database URL say, may have

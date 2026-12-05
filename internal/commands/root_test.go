@@ -221,19 +221,22 @@ func TestParseKVErrorDoesNotQuoteTheEntry(t *testing.T) {
 }
 
 // TestFlagErrorNamesDefinedFlagsOnly: a flag the command defines is named (a missing or
-// bad value), never its value; an unknown flag is not named, since the name itself may
-// be the leaked text.
+// bad value), never its value; an unknown long flag is named only when its name has the
+// shape of a flag name, and never with its value; an unknown shorthand is not named,
+// since its group may be the leaked text.
 func TestFlagErrorNamesDefinedFlagsOnly(t *testing.T) {
 	isolate(t)
-	const secret = "pw-probe-not-real-90bd"
+	const secret = "Pw.probe/not_real+90bd"
 	tests := []struct {
 		args []string
 		want string
 	}{
 		{[]string{"service", "list", "--org"}, "zentoris service list: flag --org needs a value; see --help"},
 		{[]string{"--insecure=" + secret, "version"}, "zentoris version: invalid value for flag --insecure; see --help"},
-		{[]string{"service", "list", "--ogr", secret}, "zentoris service list: invalid flag; see --help"},
+		{[]string{"service", "list", "--ogr", secret}, "zentoris service list: unknown flag --ogr; see --help"},
+		{[]string{"service", "list", "--ogr=" + secret}, "zentoris service list: unknown flag --ogr; see --help"},
 		{[]string{"service", "list", "--" + secret}, "zentoris service list: invalid flag; see --help"},
+		{[]string{"service", "list", "--" + strings.Repeat("a", 41)}, "zentoris service list: invalid flag; see --help"},
 		{[]string{"version", "-x" + secret}, "zentoris version: invalid flag; see --help"},
 	}
 	for _, tt := range tests {
