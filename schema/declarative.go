@@ -45,7 +45,8 @@ type DeclarativeStatement struct {
 	// one. A statement that runs longer fails its step.
 	TimeoutMs int64 `json:"timeoutMs,omitempty"`
 	// LockTimeoutMs bounds how long the statement waits for each lock (its
-	// lock_timeout), in milliseconds; 0 means the run's own. A statement that waits
+	// lock_timeout), in milliseconds; 0 means the run's own (for a concurrent index
+	// statement, the default of ApplyInput.ConcurrentLockTimeout). A statement that waits
 	// longer fails as a lock timeout, which the run retries like any other.
 	LockTimeoutMs int64 `json:"lockTimeoutMs,omitempty"`
 }

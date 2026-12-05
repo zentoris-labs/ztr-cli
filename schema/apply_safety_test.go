@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -374,9 +375,9 @@ func TestApplyDropsOnlyTheIndexesTheStatementLeft(t *testing.T) {
 	}
 }
 
-// A concurrent build that cannot finish while a transaction stays open fails the run;
-// the cleanup has its own retry budget, the result says when the INVALID index remains,
-// and the next run drops it.
+// A concurrent build that cannot finish while a transaction stays open fails the run
+// once its concurrent lock timeout runs out, without another attempt; the cleanup pass
+// that cannot drop the INVALID index either leaves a note, and the next run drops it.
 func TestApplyCleansUpAfterAConcurrentBuildThatTimesOut(t *testing.T) {
 	d := newTestDB(t)
 	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
@@ -392,14 +393,15 @@ func TestApplyCleansUpAfterAConcurrentBuildThatTimesOut(t *testing.T) {
 	hooks := fastHooks()
 	hooks.maxAttempts = 3
 	set := files("001_t.sql", createT, "002_i.sql", noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);")
-	r := d.apply(ApplyInput{Files: set, hooks: hooks})
+	r := d.apply(ApplyInput{Files: set, hooks: hooks, ConcurrentLockTimeout: 300 * time.Millisecond})
 	wantVerdict(t, r, VerdictFailed)
-	wantEqual(t, "error state", r.res.Errors[0].SQLState, "55P03")
+	wantEqual(t, "errors", r.res.Errors, []RunError{{SQLState: "55P03", Condition: "lock_not_available", File: "002_i.sql", Statement: 1,
+		Message: "the statement exceeded its lock timeout of 300ms"}})
 	if len(r.res.Notes) != 1 || r.res.Notes[0].Rule != noteInvalidIndex {
 		t.Fatalf("notes = %+v, want %s", r.res.Notes, noteInvalidIndex)
 	}
-	if n := strings.Count(r.log, "lock timeout in 002_i.sql"); n < 3 {
-		t.Fatalf("%d lock timeouts logged, want the statement's and the cleanup's own retries:\n%s", n, r.log)
+	if n := strings.Count(r.log, "lock timeout in 002_i.sql"); n != 0 {
+		t.Fatalf("%d lock timeouts retried, want none after the concurrent lock timeout ran out:\n%s", n, r.log)
 	}
 	_ = tx.Rollback()
 	r = d.apply(ApplyInput{Files: set})
@@ -952,4 +954,46 @@ func TestServerIdentity(t *testing.T) {
 			t.Fatalf("identity = %q, %v; want the start time, address and port", fallback, err)
 		}
 	})
+}
+
+// A concurrent index build waits for every transaction holding a snapshot older than
+// its build, also one that never touches the table. That wait is bounded by the longer
+// ConcurrentLockTimeout, not the run's short lock_timeout, so the build outwaits an
+// unrelated long reader (a report, a backup) and ends applied without a retry.
+func TestApplyConcurrentBuildOutwaitsAnUnrelatedSnapshot(t *testing.T) {
+	d := newTestDB(t)
+	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
+	d.exec(`INSERT INTO t SELECT g, 'a', 'b' FROM generate_series(1, 1000) g`)
+	reader, err := d.other.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Rollback() }()
+	// The first query takes the transaction's snapshot; pg_class, never t.
+	if _, err := reader.Exec(`SELECT count(*) FROM pg_class`); err != nil {
+		t.Fatal(err)
+	}
+	hooks := fastHooks()
+	hold := 10 * hooks.lockTimeout
+	ended := make(chan struct{})
+	timer := time.AfterFunc(hold, func() { _ = reader.Commit(); close(ended) })
+	defer timer.Stop()
+	set := files("001_t.sql", createT,
+		"002_i.sql", noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);\nREINDEX INDEX CONCURRENTLY t_a;\nDROP INDEX CONCURRENTLY IF EXISTS t_a;")
+	start := time.Now()
+	r := d.apply(ApplyInput{Files: set, hooks: hooks, ConcurrentLockTimeout: 30 * time.Second})
+	took := time.Since(start)
+	wantVerdict(t, r, VerdictApplied)
+	select {
+	case <-ended:
+	default:
+		t.Fatalf("the run ended after %s, before the reader did", took)
+	}
+	if took < hold {
+		t.Fatalf("the run took %s; it cannot finish before the reader ends after %s", took, hold)
+	}
+	wantEqual(t, "retries", r.res.Steps[0].Retries, 0)
+	if !strings.Contains(r.log, "002_i.sql statement 1 is still running after") {
+		t.Fatalf("log does not report the long wait:\n%s", r.log)
+	}
 }

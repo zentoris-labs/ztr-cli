@@ -193,6 +193,26 @@ func nonTransactional(toks []token) string {
 	return ""
 }
 
+// concurrentIndex reports a statement that builds, rebuilds or drops an index
+// concurrently: CREATE [UNIQUE] INDEX CONCURRENTLY, REINDEX ... CONCURRENTLY (or with the
+// CONCURRENTLY option) and DROP INDEX CONCURRENTLY. Each takes only a SHARE UPDATE
+// EXCLUSIVE lock on its table, which blocks no reads or writes, and waits for older
+// transactions as lock waits. ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY is not one:
+// its second step takes an ACCESS EXCLUSIVE lock on the partition.
+func concurrentIndex(toks []token) bool {
+	w := words(toks)
+	switch w.up(0) {
+	case "CREATE":
+		return w.seq(w.skip(1, "UNIQUE"), "INDEX", "CONCURRENTLY")
+	case "DROP":
+		return w.seq(1, "INDEX", "CONCURRENTLY")
+	case "REINDEX":
+		i := w.skipParens(1)
+		return w.up(i+1) == "CONCURRENTLY" || optionOn(w, "CONCURRENTLY")
+	}
+	return false
+}
+
 // transactionControl names a statement that starts, ends or marks a transaction, and
 // returns "" for any other statement. A migration never controls transactions itself:
 // the runner owns them.

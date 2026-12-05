@@ -206,3 +206,35 @@ func FuzzAnalyzeFile(f *testing.F) {
 		}
 	})
 }
+
+// TestConcurrentIndex: only statements that take no stronger lock than SHARE UPDATE
+// EXCLUSIVE on their table get the concurrent lock timeout.
+func TestConcurrentIndex(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"CREATE INDEX CONCURRENTLY i ON t (a)":                         true,
+		"create unique index concurrently if not exists i ON t (a)":    true,
+		"DROP INDEX CONCURRENTLY IF EXISTS i":                          true,
+		"REINDEX INDEX CONCURRENTLY i":                                 true,
+		"REINDEX TABLE CONCURRENTLY t":                                 true,
+		"REINDEX (VERBOSE) TABLE CONCURRENTLY t":                       true,
+		"REINDEX (CONCURRENTLY) INDEX i":                               true,
+		"REINDEX SCHEMA CONCURRENTLY s":                                true,
+		"REINDEX (CONCURRENTLY false) INDEX i":                         false,
+		"REINDEX INDEX i":                                              false,
+		"CREATE INDEX i ON t (a)":                                      false,
+		"DROP INDEX i":                                                 false,
+		"ALTER TABLE p DETACH PARTITION p1 CONCURRENTLY":               false,
+		"REFRESH MATERIALIZED VIEW CONCURRENTLY v":                     false,
+		"SELECT 'CREATE INDEX CONCURRENTLY i ON t (a)'":                false,
+		"CREATE INDEX /* CONCURRENTLY */ i ON t (a)":                   false,
+		"COMMENT ON INDEX i IS 'built with CREATE INDEX CONCURRENTLY'": false,
+	} {
+		got, err := Split(sql)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("Split(%q) = %v, %v", sql, got, err)
+		}
+		if c := concurrentIndex(got[0].tokens); c != want {
+			t.Errorf("concurrentIndex(%q) = %v, want %v", sql, c, want)
+		}
+	}
+}

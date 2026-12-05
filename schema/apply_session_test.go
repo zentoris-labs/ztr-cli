@@ -218,8 +218,8 @@ func TestApplyRunnerSQLErrorHasNoPositionInTheFile(t *testing.T) {
 	}
 }
 
-// A concurrent index build blocked by an open writer transaction fails on its own lock
-// timeout; the cleanup that then cannot drop the INVALID index either leaves a note, not
+// A concurrent index build blocked by an open writer transaction fails on its concurrent
+// lock timeout; the cleanup that then cannot drop the INVALID index either leaves a note, not
 // the run's error.
 func TestApplyBlockedConcurrentBuildReportsTheFileStatement(t *testing.T) {
 	d := newTestDB(t)
@@ -232,11 +232,12 @@ func TestApplyBlockedConcurrentBuildReportsTheFileStatement(t *testing.T) {
 	if _, err := tx.Exec(`INSERT INTO t VALUES (1, 'a', 'b')`); err != nil {
 		t.Fatal(err)
 	}
-	r := d.apply(ApplyInput{Files: files("001_t.sql", createT, "002_i.sql", noTx+"SELECT 1;\nCREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);")})
+	r := d.apply(ApplyInput{Files: files("001_t.sql", createT, "002_i.sql", noTx+"SELECT 1;\nCREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);"),
+		ConcurrentLockTimeout: 300 * time.Millisecond})
 	wantVerdict(t, r, VerdictFailed)
 	e := r.res.Errors[0]
-	if len(r.res.Errors) != 1 || e.File != "002_i.sql" || e.Statement != 2 || e.SQLState != "55P03" || e.Message != "" {
-		t.Fatalf("errors = %+v; want only the file statement's 55P03", r.res.Errors)
+	if len(r.res.Errors) != 1 || e.File != "002_i.sql" || e.Statement != 2 || e.SQLState != "55P03" || e.Message != "the statement exceeded its lock timeout of 300ms" {
+		t.Fatalf("errors = %+v; want only the file statement's 55P03 on its concurrent lock timeout", r.res.Errors)
 	}
 	notes := 0
 	for _, f := range r.res.Notes {

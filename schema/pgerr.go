@@ -169,6 +169,30 @@ func statementLimit(ctx context.Context, err error, s Statement, elapsed time.Du
 	return err
 }
 
+// finalWait is a lock wait under the concurrent lock timeout that ran out: the run
+// waited that long already, so the error is not retried. It unwraps to the error.
+type finalWait struct{ err error }
+
+func (e *finalWait) Error() string { return e.err.Error() }
+func (e *finalWait) Unwrap() error { return e.err }
+
+// longWaitLimit marks the error of a statement or cleanup drop that ran for elapsed under
+// a lock timeout of lockMs as a finalWait when it is that lock timeout (SQLSTATE 55P03
+// from the server's interrupt handler after at least lockMs, the run's context not
+// ended). A migration statement's (a server error, not the runner's own) is also its own
+// limit (limitError), so the run's error says which limit ran out.
+func longWaitLimit(ctx context.Context, err error, lockMs int64, elapsed time.Duration) error {
+	var pgErr *pgconn.PgError
+	if ctx.Err() != nil || !errors.As(err, &pgErr) || pgErr.Code != "55P03" || pgErr.Routine != "ProcessInterrupts" || elapsed.Milliseconds() < lockMs {
+		return err
+	}
+	var own *runnerSQLError
+	if errors.As(err, &own) {
+		return &finalWait{err}
+	}
+	return &finalWait{&limitError{err: pgErr, what: "lock timeout", ms: lockMs}}
+}
+
 // sessionRefused is a unit that could not get a session: the server kept refusing new
 // connections for the run's attempts. Nothing of the unit ran.
 type sessionRefused struct {

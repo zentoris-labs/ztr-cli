@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -450,10 +451,17 @@ func (r *runner) dropLeftovers(ctx context.Context, file string, k int, lo lefto
 	return nil
 }
 
-// dropIndex drops one index concurrently; qualified is already quoted.
+// dropIndex drops one index concurrently, under the run's concurrent lock timeout (see
+// ApplyInput.ConcurrentLockTimeout), and sets the run's lock timeout again after it;
+// qualified is already quoted.
 func (r *runner) dropIndex(ctx context.Context, qualified string) error {
-	if err := r.pinTimeouts(ctx, false); err != nil {
+	lockMs := r.concurrentLockTimeout.Milliseconds()
+	if err := r.setTimeouts(ctx, false, lockMs, 0); err != nil {
 		return err
 	}
-	return r.exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+qualified)
+	start := time.Now()
+	if err := r.exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+qualified); err != nil {
+		return longWaitLimit(ctx, err, lockMs, time.Since(start))
+	}
+	return r.pinTimeouts(ctx, false)
 }

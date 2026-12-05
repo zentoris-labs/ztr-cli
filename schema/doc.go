@@ -189,7 +189,12 @@
 // have it), and every statement runs with a short lock_timeout and statement_timeout 0,
 // both set just before it, which a file, a role or a database setting cannot change; the run's context is its only time limit, and when it ends the
 // running statement is cancelled on the server. A lock timeout is retried with backoff a
-// bounded number of times. Statements go through the extended query protocol, one
+// bounded number of times. A concurrent index statement (CREATE INDEX CONCURRENTLY,
+// REINDEX ... CONCURRENTLY, DROP INDEX CONCURRENTLY, and the run's own drop of an INVALID
+// index) blocks no reads or writes while it waits, but must wait for every older
+// transaction in the database, so it runs under a much longer lock_timeout,
+// ApplyInput.ConcurrentLockTimeout (ten minutes by default), is reported in the log while
+// it keeps running, and fails without another attempt when a wait runs out. Statements go through the extended query protocol, one
 // command each. Ledger writes run after SET CONSTRAINTS ALL IMMEDIATE, so deferred
 // triggers fire under the file's own settings, and then with search_path pg_catalog as
 // the role the unit's session started as - which is also the role that creates the
@@ -298,7 +303,8 @@
 // the difference. Each stored statement (DeclarativeStatement) may carry its own
 // statement and lock timeouts, in milliseconds; they bound only that statement - set
 // for its transaction, or for its own session when it runs alone - and the run's apply
-// to every other. A statement past its timeout fails its step (SQLSTATE 57014, the
+// to every other (a concurrent index statement without its own lock timeout gets the
+// default concurrent one, see Apply). A statement past its timeout fails its step (SQLSTATE 57014, the
 // message naming the timeout); one past its lock timeout fails as a lock timeout,
 // retried like any other. The limits are not part of a step's checksum, so a step
 // resumes by position whatever its limits. A step whose statements all ran without

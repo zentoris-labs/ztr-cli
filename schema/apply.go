@@ -77,6 +77,14 @@ type ApplyInput struct {
 	// WARNING a migration statement raised). Every line is filtered like RunError. Nil
 	// discards the log.
 	Log io.Writer
+	// ConcurrentLockTimeout is the lock_timeout of the statements that run alone and take
+	// only a SHARE UPDATE EXCLUSIVE lock on their table: CREATE INDEX CONCURRENTLY,
+	// REINDEX ... CONCURRENTLY, DROP INDEX CONCURRENTLY, and the run's own cleanup drop
+	// of an INVALID index. Such a statement blocks no reads or writes while it waits, but
+	// it waits for every older transaction in the database, so its wait is bounded by this
+	// instead of the run's short lock_timeout. A wait that runs out fails the statement
+	// without another attempt. Zero means ten minutes; the largest value is 2147483647ms.
+	ConcurrentLockTimeout time.Duration
 
 	hooks *applyHooks
 }
@@ -108,13 +116,29 @@ type applyHooks struct {
 	afterCatalogRead func()
 }
 
+// defaultConcurrentLockTimeout is the lock_timeout of a concurrent index statement (see
+// ApplyInput.ConcurrentLockTimeout) when the input sets none. Such a statement waits, as
+// lock waits, for every transaction that writes to its table and for every transaction in
+// the database whose snapshot is older than its build - a long report or a pg_dump
+// backup included, even one that never reads the table. Its lock request blocks no reads
+// or writes while it waits, so it gets far longer than the run's short lock_timeout: ten
+// minutes, long enough to outwait an ordinary long reader. lock_timeout bounds each wait
+// on its own. When one wait runs out, the statement fails without another attempt, so a
+// run that cannot finish the statement still ends: after at most about twice this long
+// for that statement (its wait, then one cleanup pass that may wait as long to drop the
+// INVALID index it left).
+const defaultConcurrentLockTimeout = 10 * time.Minute
+
 // Run defaults: a short lock_timeout, a bounded number of attempts and a capped
 // exponential backoff between them.
 const (
 	defaultLockTimeout = 3 * time.Second
-	defaultMaxAttempts = 6
-	maxBackoff         = 30 * time.Second
-	defaultLockPoll    = 500 * time.Millisecond
+	// maxConcurrentLockTimeout is the largest ApplyInput.ConcurrentLockTimeout, the
+	// largest lock_timeout PostgreSQL accepts.
+	maxConcurrentLockTimeout = (1<<31 - 1) * time.Millisecond
+	defaultMaxAttempts       = 6
+	maxBackoff               = 30 * time.Second
+	defaultLockPoll          = 500 * time.Millisecond
 	// defaultKeepAlive is how often the lock connection is used while units run.
 	defaultKeepAlive = 10 * time.Second
 )

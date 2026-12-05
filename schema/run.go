@@ -53,6 +53,14 @@ import (
 // the run's context is its only other time limit, and a cancelled context
 // cancels the running statement on the server. A statement that times out waiting for a
 // lock is retried with backoff, and the run fails after a bounded number of attempts.
+// A concurrent index statement - CREATE INDEX CONCURRENTLY, REINDEX ... CONCURRENTLY,
+// DROP INDEX CONCURRENTLY, and the run's own drop of an INVALID index - takes only a
+// SHARE UPDATE EXCLUSIVE lock, which blocks no reads or writes, but waits for every
+// transaction in the database older than its build, a backup included. It runs under the
+// longer in.ConcurrentLockTimeout (ten minutes unless set) instead; the log reports it
+// while it keeps running, and a wait that runs out fails the statement without another
+// attempt. ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY keeps the short timeout: it
+// takes an ACCESS EXCLUSIVE lock on the partition.
 // Each statement is sent through the extended query protocol, so a statement text
 // holding two commands is refused by the server instead of running both.
 //
@@ -105,17 +113,21 @@ type runner struct {
 	lc  *pgconn.PgConn // the lock connection; it never runs migration SQL
 	// lcMu serialises the lock connection between the run and its keep-alive.
 	lcMu sync.Mutex
+	// logMu serialises the log between the run and a long statement's progress lines.
+	logMu sync.Mutex
 	// connect opens the session of one unit; release closes it.
 	connect func(context.Context) (c *pgconn.PgConn, release func(), err error)
 
-	lockTimeout    time.Duration
-	maxAttempts    int
-	backoff        func(int) time.Duration
-	lockPoll       time.Duration
-	keepAliveEvery time.Duration
-	afterUnit      func(string, int, uint32)
-	onLockTimeout  func(string, int)
-	onKeepAlive    func()
+	lockTimeout time.Duration
+	// concurrentLockTimeout bounds each lock wait of a concurrent index statement.
+	concurrentLockTimeout time.Duration
+	maxAttempts           int
+	backoff               func(int) time.Duration
+	lockPoll              time.Duration
+	keepAliveEvery        time.Duration
+	afterUnit             func(string, int, uint32)
+	onLockTimeout         func(string, int)
+	onKeepAlive           func()
 
 	// server identifies the server that holds the run's lock; every unit's session must
 	// reach the same one.
@@ -148,6 +160,7 @@ type runner struct {
 func (r *runner) settings() {
 	r.lockTimeout, r.maxAttempts, r.backoff, r.lockPoll = defaultLockTimeout, defaultMaxAttempts, defaultBackoff, defaultLockPoll
 	r.keepAliveEvery = defaultKeepAlive
+	r.concurrentLockTimeout = cmp.Or(r.in.ConcurrentLockTimeout, defaultConcurrentLockTimeout)
 	if h := r.in.hooks; h != nil {
 		if h.lockTimeout > 0 {
 			r.lockTimeout = h.lockTimeout
@@ -169,6 +182,8 @@ func (r *runner) settings() {
 }
 
 func (r *runner) logf(format string, args ...any) {
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
 	if r.in.Log != nil {
 		_, _ = fmt.Fprintf(r.in.Log, format+"\n", args...)
 	}
@@ -226,6 +241,9 @@ func (r *runner) validate() bool {
 	}
 	if bad > 0 {
 		errs = append(errs, RunError{Message: fmt.Sprintf("%d file names are not valid migration names: %s", bad, checkName("."))})
+	}
+	if in.ConcurrentLockTimeout < 0 || in.ConcurrentLockTimeout > maxConcurrentLockTimeout {
+		errs = append(errs, RunError{Message: fmt.Sprintf("the concurrent lock timeout must be 0 to %dms", maxConcurrentLockTimeout.Milliseconds())})
 	}
 	if in.Adopt != nil && in.Baseline != "" {
 		errs = append(errs, RunError{Message: "adopt and baseline exclude each other"})
@@ -742,14 +760,20 @@ func (r *runner) setTimeouts(ctx context.Context, local bool, lockMs, stmtMs int
 }
 
 // runStatement runs one migration statement with the timeouts pinned first: the run's,
-// or the statement's own where it has them (a declarative statement), set for the
-// transaction (inTx) or the session. After a statement that had its own, the run's are
-// set again, so they bound only that statement - not the next one, nor the runner's own
-// SQL after it (the ledger write, the catalog hash, the COMMIT).
+// the statement's own where it has them (a declarative statement), or for a concurrent
+// index statement without its own lock timeout the run's concurrent lock timeout, set for
+// the transaction (inTx) or the session. After a statement that had other limits than
+// the run's, the run's are set again, so they bound only that statement - not the next
+// one, nor the runner's own SQL after it (the ledger write, the catalog hash, the COMMIT).
 func (r *runner) runStatement(ctx context.Context, file string, k int, s Statement, inTx bool) error {
-	own := s.timeoutMs > 0 || s.lockTimeoutMs > 0
+	lockMs := cmp.Or(s.lockTimeoutMs, r.lockTimeout.Milliseconds())
+	long := s.lockTimeoutMs == 0 && concurrentIndex(s.tokens)
+	if long {
+		lockMs = r.concurrentLockTimeout.Milliseconds()
+	}
+	own := s.timeoutMs > 0 || s.lockTimeoutMs > 0 || long
 	if own {
-		if err := r.setTimeouts(ctx, inTx, cmp.Or(s.lockTimeoutMs, r.lockTimeout.Milliseconds()), s.timeoutMs); err != nil {
+		if err := r.setTimeouts(ctx, inTx, lockMs, s.timeoutMs); err != nil {
 			return err
 		}
 	} else if err := r.pinTimeouts(ctx, inTx); err != nil {
@@ -758,14 +782,51 @@ func (r *runner) runStatement(ctx context.Context, file string, k int, s Stateme
 	r.file, r.stmt = file, k+1
 	defer func() { r.stmt = 0 }()
 	start := time.Now()
+	stop := func() {}
+	if long {
+		stop = r.whileRunning(file, k+1)
+	}
 	_, _, err := execParams(ctx, r.pc, s.SQL) // the file's own statement: its errors are the file's
+	stop()
 	if err != nil {
+		if long {
+			return longWaitLimit(ctx, err, lockMs, time.Since(start))
+		}
 		return statementLimit(ctx, err, s, time.Since(start))
 	}
 	if own {
 		return r.pinTimeouts(ctx, inTx)
 	}
 	return nil
+}
+
+// longWaitEvery is how often a concurrent index statement that is still running is
+// reported after the first report; a package var so a test can shorten it.
+var longWaitEvery = time.Minute
+
+// whileRunning reports in the log, once the statement has run for the run's lock timeout
+// and then every longWaitEvery, that statement stmt of file is still running, so a long
+// wait for older transactions stays visible. The returned func stops the reports.
+func (r *runner) whileRunning(file string, stmt int) (stop func()) {
+	start := time.Now()
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		t := time.NewTimer(r.lockTimeout)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				r.logf("%s statement %d is still running after %s; a concurrent index statement also waits for older transactions in the database to end, up to %s per wait",
+					file, stmt, time.Since(start).Round(100*time.Millisecond), r.concurrentLockTimeout)
+				t.Reset(longWaitEvery)
+			}
+		}
+	}()
+	return func() { close(done); <-finished }
 }
 
 // guard locks file's ledger row in the current transaction and fails unless it is what
@@ -1212,7 +1273,8 @@ func (r *runner) rollback(ctx context.Context) {
 // waiting the backoff.
 func (r *runner) backoffAfter(ctx context.Context, err error, attempt int, file string, stmt int) bool {
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || attempt >= r.maxAttempts {
+	var final *finalWait
+	if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || attempt >= r.maxAttempts || errors.As(err, &final) {
 		return false
 	}
 	r.retries++
