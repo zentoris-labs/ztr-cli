@@ -301,8 +301,11 @@ leaves out come from the standard `PG*` environment variables, as with any libpq
 `--database-url postgres://localhost:5432` with `PGUSER`, `PGPASSWORD` and `PGDATABASE` set
 uses those.
 
-A pending file that deletes or may rewrite data (`DROP`, `TRUNCATE`, an unqualified `DELETE`,
-a column type change, ...) is applied only with `--allow-destructive`; without it the run ends
+A pending file that deletes or may rewrite data is applied only with `--allow-destructive`: a
+`DROP TABLE`, `DROP SCHEMA`, `DROP MATERIALIZED VIEW`, `DROP SEQUENCE`, `DROP EXTENSION`,
+`DROP OWNED` or any `DROP ... CASCADE`, a `TRUNCATE`, a `DELETE` or `UPDATE` without `WHERE`, a
+dropped column, a column or composite-attribute type change, and a `DO` block, whose body is not
+checked. Without the flag the run ends
 `needs-approval`, names the file and exits non-zero. The run is all or nothing: the additive
 files before a destructive one are not applied either. An empty database is the exception and
 gets every file, destructive ones included, without the flag.

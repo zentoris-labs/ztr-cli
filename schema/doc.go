@@ -75,9 +75,17 @@
 //
 // Destructive changes - the file deletes data or may rewrite it: drop-table, drop-schema,
 // drop-column (ALTER TABLE ... DROP [COLUMN]), truncate, delete-without-where (a DELETE
-// with no WHERE at its own level, including inside a WITH), column-type-change. A
+// with no WHERE at its own level, including inside a WITH), column-type-change,
+// drop-materialized-view, drop-sequence, drop-extension (its own tables go with it),
+// drop-database, drop-owned, drop-cascade (a DROP of any other object WITH CASCADE, which
+// drops what depends on it: each column of a dropped type or domain, for example),
+// update-without-where (an UPDATE command with no WHERE at its own level, in a WITH or
+// after one included), type-attribute-change (ALTER TYPE ... DROP ATTRIBUTE or ALTER
+// ATTRIBUTE ... TYPE) and do-block (a DO block: its body is not checked, so it counts). A
 // statement alone does not show a column's previous type, so whether a type change
-// narrows it cannot be decided; every ALTER COLUMN ... TYPE counts as destructive.
+// narrows it cannot be decided; every ALTER COLUMN ... TYPE counts as destructive. A
+// statement that runs code defined elsewhere (CALL, a SELECT of a function) is not
+// classified by what that code does.
 //
 // Hazards - warnings for statements that hold a lock the application may wait on:
 // create-index-locks, drop-index-locks, reindex-locks (no CONCURRENTLY),

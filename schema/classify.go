@@ -468,17 +468,38 @@ type finding struct {
 	msg  string
 }
 
-// destructive returns the destructive changes a statement makes.
+// destructive returns the destructive changes a statement makes. It is conservative:
+// a statement that may delete or rewrite data it cannot see counts (a DO block's body, a
+// DROP ... CASCADE, which also drops whatever depends on the object - a column of a
+// dropped type or domain with its data, for example).
 func destructive(toks []token) []finding {
 	w := words(toks)
 	var out []finding
+	add := func(rule, msg string) { out = append(out, finding{rule, msg}) }
 	switch {
 	case w.seq(0, "DROP", "TABLE"):
-		out = append(out, finding{ruleDropTable, "DROP TABLE deletes a table and its data"})
+		add(ruleDropTable, "DROP TABLE deletes a table and its data")
 	case w.seq(0, "DROP", "SCHEMA"):
-		out = append(out, finding{ruleDropSchema, "DROP SCHEMA deletes a schema and everything in it"})
+		add(ruleDropSchema, "DROP SCHEMA deletes a schema and everything in it")
+	case w.seq(0, "DROP", "MATERIALIZED", "VIEW"):
+		add(ruleDropMatView, "DROP MATERIALIZED VIEW deletes a materialized view and the data it holds")
+	case w.seq(0, "DROP", "SEQUENCE"):
+		add(ruleDropSequence, "DROP SEQUENCE deletes a sequence and its current value")
+	case w.seq(0, "DROP", "EXTENSION"):
+		add(ruleDropExtension, "DROP EXTENSION deletes the extension's objects, its own tables with their data included, and with CASCADE every object that uses it")
+	case w.seq(0, "DROP", "DATABASE"):
+		add(ruleDropDatabase, "DROP DATABASE deletes a database and everything in it")
+	case w.seq(0, "DROP", "OWNED"):
+		add(ruleDropOwned, "DROP OWNED deletes every object the roles own, with its data")
+	case w.up(0) == "DROP" && w.topLevel(1, "CASCADE"):
+		add(ruleDropCascade, "DROP ... CASCADE also deletes every object that depends on this one, for example each column of a dropped type or domain with its data")
 	case w.up(0) == "TRUNCATE":
-		out = append(out, finding{ruleTruncate, "TRUNCATE deletes every row of a table"})
+		add(ruleTruncate, "TRUNCATE deletes every row of a table")
+	case w.up(0) == "DO":
+		add(ruleDoBlock, "the body of a DO block is not checked, so it counts as destructive: it may delete or rewrite data")
+	}
+	if alterTypeAttribute(w) {
+		add(ruleTypeAttribute, "ALTER TYPE ... DROP ATTRIBUTE or ALTER ATTRIBUTE ... TYPE deletes or converts a composite type's attribute, in every table of that type with CASCADE")
 	}
 	if _, actions, ok := alterTable(toks); ok {
 		for _, a := range actions {
@@ -492,9 +513,58 @@ func destructive(toks []token) []finding {
 		}
 	}
 	if unqualifiedDelete(w) {
-		out = append(out, finding{ruleDeleteAll, "DELETE without a WHERE clause deletes every row of a table"})
+		add(ruleDeleteAll, "DELETE without a WHERE clause deletes every row of a table")
+	}
+	if unqualifiedUpdate(w) {
+		add(ruleUpdateAll, "UPDATE without a WHERE clause rewrites every row of a table")
 	}
 	return out
+}
+
+// alterTypeAttribute reports an ALTER TYPE with a DROP ATTRIBUTE or ALTER ATTRIBUTE ...
+// [SET DATA] TYPE action.
+func alterTypeAttribute(w words) bool {
+	if !w.seq(0, "ALTER", "TYPE") {
+		return false
+	}
+	_, i := w.name(2)
+	for _, a := range w.clauses(i) {
+		switch {
+		case a.seq(0, "DROP", "ATTRIBUTE"):
+			return true
+		case a.seq(0, "ALTER", "ATTRIBUTE"):
+			_, j := a.name(a.skip(2))
+			if a.seq(j, "SET", "DATA") {
+				j += 2
+			}
+			if a.up(j) == "TYPE" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// unqualifiedUpdate reports whether an UPDATE command in the statement has no WHERE
+// clause at its own depth: the statement's own UPDATE, one in a WITH query, or the
+// UPDATE after a WITH. An UPDATE keyword anywhere else is not a command (FOR UPDATE, DO
+// UPDATE, ON UPDATE, OR UPDATE, GRANT ... UPDATE, THEN UPDATE), and a CREATE statement
+// (a rule, a function body) defines an UPDATE without running it.
+func unqualifiedUpdate(w words) bool {
+	if w.up(0) == "CREATE" {
+		return false
+	}
+	command := func(i int) bool {
+		if w.up(i) != "UPDATE" {
+			return false
+		}
+		if i == 0 {
+			return true
+		}
+		prev := w[i-1].kind
+		return prev == tokLParen || (prev == tokRParen && w.up(0) == "WITH")
+	}
+	return unqualified(w, command)
 }
 
 // alterColumnType reports whether an ALTER TABLE action changes a column's type:
@@ -512,11 +582,17 @@ func alterColumnType(a words) bool {
 }
 
 // unqualifiedDelete reports whether any DELETE in the statement, at any nesting depth,
-// has no WHERE clause at its own depth. One pass: a DELETE opens a pending mark at its
-// depth, a WHERE at that depth clears it, and a mark still open when its depth closes
-// (or the statement ends) is an unqualified DELETE.
+// has no WHERE clause at its own depth.
 func unqualifiedDelete(w words) bool {
-	pending := []bool{false} // pending[d]: a DELETE at depth d has not met its WHERE
+	return unqualified(w, func(i int) bool { return w.up(i) == "DELETE" && w.up(i+1) == "FROM" })
+}
+
+// unqualified reports whether a command that starts where starts reports true has no
+// WHERE clause at its own depth. One pass: a command opens a pending mark at its depth,
+// a WHERE at that depth clears it, and a mark still open when its depth closes (or the
+// statement ends) is an unqualified command.
+func unqualified(w words, starts func(i int) bool) bool {
+	pending := []bool{false} // pending[d]: a command at depth d has not met its WHERE
 	for i := range w {
 		d := len(pending) - 1
 		switch {
@@ -530,7 +606,7 @@ func unqualifiedDelete(w words) bool {
 				return true
 			}
 			pending = pending[:d]
-		case w.up(i) == "DELETE" && w.up(i+1) == "FROM":
+		case starts(i):
 			pending[d] = true
 		case w.up(i) == "WHERE":
 			pending[d] = false

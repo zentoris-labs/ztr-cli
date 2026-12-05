@@ -41,7 +41,7 @@ var analyzeCases = []analyzeCase{
 
 	// Non-transactional statements in a transactional file.
 	{name: "CONCURRENTLY only in a comment is accepted", sql: "-- Build it CONCURRENTLY later.\nCREATE INDEX i ON new_t (a); /* not CONCURRENTLY */", hazards: []string{ruleIndexLocks}},
-	{name: "CONCURRENTLY only in strings and dollar bodies is accepted", sql: "COMMENT ON TABLE t IS 'CREATE INDEX CONCURRENTLY';\nDO $$ BEGIN RAISE NOTICE 'VACUUM'; END $$;\nCREATE FUNCTION f() RETURNS text LANGUAGE sql AS $fn$ SELECT 'DROP INDEX CONCURRENTLY x' $fn$;", lint: []string{ruleOpaqueBody}},
+	{name: "CONCURRENTLY only in strings and dollar bodies is accepted", sql: "COMMENT ON TABLE t IS 'CREATE INDEX CONCURRENTLY';\nDO $$ BEGIN RAISE NOTICE 'VACUUM'; END $$;\nCREATE FUNCTION f() RETURNS text LANGUAGE sql AS $fn$ SELECT 'DROP INDEX CONCURRENTLY x' $fn$;", destructive: []string{ruleDoBlock}, lint: []string{ruleOpaqueBody}},
 	{name: "real CREATE INDEX CONCURRENTLY refused", sql: "CREATE INDEX CONCURRENTLY i ON t (a);", refusals: []string{ruleNonTransactional}},
 	{name: "real DROP INDEX CONCURRENTLY refused", sql: "DROP INDEX CONCURRENTLY IF EXISTS i;", refusals: []string{ruleNonTransactional}},
 	{name: "VACUUM refused", sql: "VACUUM ANALYZE t;", refusals: []string{ruleNonTransactional}},
@@ -77,6 +77,33 @@ var analyzeCases = []analyzeCase{
 	{name: "column type change", sql: "ALTER TABLE t ALTER COLUMN c TYPE bigint;", destructive: []string{ruleColumnType}, hazards: []string{ruleTypeRewrite}},
 	{name: "column type change with SET DATA", sql: "ALTER TABLE t ALTER c SET DATA TYPE varchar(10) USING left(c, 10);", destructive: []string{ruleColumnType}, hazards: []string{ruleTypeRewrite}},
 	{name: "DROP INDEX is not destructive", sql: "DROP INDEX i;", hazards: []string{ruleDropIndexLocks}},
+	{name: "DROP ... CASCADE of any object", sql: "DROP TYPE mood CASCADE;\nDROP DOMAIN IF EXISTS d CASCADE;\nDROP FUNCTION f() CASCADE;\nDROP VIEW v, w CASCADE;\nDROP TRIGGER tr ON t CASCADE;",
+		destructive: []string{ruleDropCascade, ruleDropCascade, ruleDropCascade, ruleDropCascade, ruleDropCascade}},
+	{name: "DROP TABLE ... CASCADE is one finding", sql: "DROP TABLE t CASCADE;", destructive: []string{ruleDropTable}},
+	{name: "DROP without CASCADE of an object holding no data", sql: "DROP TYPE mood;\nDROP DOMAIN d RESTRICT;\nDROP FUNCTION f();\nDROP VIEW v;\nDROP TRIGGER tr ON t;"},
+	{name: "DROP EXTENSION", sql: "DROP EXTENSION IF EXISTS hstore;\nDROP EXTENSION hstore CASCADE;", destructive: []string{ruleDropExtension, ruleDropExtension}},
+	{name: "DROP OWNED", sql: "DROP OWNED BY app_role;", destructive: []string{ruleDropOwned}},
+	{name: "DROP MATERIALIZED VIEW", sql: "DROP MATERIALIZED VIEW IF EXISTS mv;", destructive: []string{ruleDropMatView}},
+	{name: "DROP SEQUENCE", sql: "DROP SEQUENCE s;", destructive: []string{ruleDropSequence}},
+	{name: "DROP DATABASE", sql: noTx + "DROP DATABASE IF EXISTS other;", nonTx: true, destructive: []string{ruleDropDatabase}},
+	{name: "UPDATE without WHERE", sql: "UPDATE users SET email = NULL;\nUPDATE ONLY t SET c = 1 RETURNING id;", destructive: []string{ruleUpdateAll, ruleUpdateAll}},
+	{name: "UPDATE with WHERE", sql: "UPDATE t SET c = 1 WHERE id = 1;\nUPDATE t SET c = u.c FROM u WHERE u.id = t.id;"},
+	{name: "WHERE inside parentheses does not qualify an UPDATE", sql: "UPDATE t SET c = (SELECT max(a) FROM u WHERE u.id = 1);", destructive: []string{ruleUpdateAll}},
+	{name: "UPDATE without WHERE in a CTE", sql: "WITH u AS (UPDATE t SET c = 1 RETURNING id) SELECT count(*) FROM u WHERE true;", destructive: []string{ruleUpdateAll}},
+	{name: "UPDATE without WHERE after a CTE", sql: "WITH x AS (SELECT 1 AS v) UPDATE t SET c = (SELECT v FROM x);", destructive: []string{ruleUpdateAll}},
+	{name: "UPDATE as a keyword elsewhere is not an UPDATE", sql: "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET c = excluded.c;\n" +
+		"SELECT * FROM t FOR UPDATE;\nSELECT * FROM t FOR NO KEY UPDATE;\n" +
+		"CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\nCREATE TRIGGER tu AFTER UPDATE OF c ON t FOR EACH ROW EXECUTE FUNCTION f();\n" +
+		"GRANT SELECT, UPDATE ON t TO r;\nREVOKE UPDATE ON t FROM r;\nCREATE POLICY p ON t FOR UPDATE USING (true);\n" +
+		"MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET c = s.c;\n" +
+		"CREATE RULE r AS ON UPDATE TO t DO INSTEAD (UPDATE u SET c = 1);\n" +
+		"CREATE FUNCTION g() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE t SET c = 1; END;\n" +
+		"ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (u) REFERENCES u (id) ON UPDATE CASCADE ON DELETE CASCADE NOT VALID;\n" +
+		"SELECT 'UPDATE t SET c = 1';"},
+	{name: "composite type attribute change", sql: "ALTER TYPE comp DROP ATTRIBUTE IF EXISTS a;\nALTER TYPE comp ALTER ATTRIBUTE b SET DATA TYPE bigint, ADD ATTRIBUTE c int;",
+		destructive: []string{ruleTypeAttribute, ruleTypeAttribute}},
+	{name: "composite type attribute added", sql: "ALTER TYPE comp ADD ATTRIBUTE c int;\nALTER TYPE comp RENAME ATTRIBUTE c TO d;"},
+	{name: "DROP CONSTRAINT ... CASCADE drops constraints, not data", sql: "ALTER TABLE t DROP CONSTRAINT k CASCADE;"},
 	{name: "additive file", sql: "CREATE TABLE t (id int PRIMARY KEY);\nALTER TABLE t ADD COLUMN c text;"},
 
 	// Lock hazards.
@@ -111,7 +138,7 @@ var analyzeCases = []analyzeCase{
 			"CREATE OR REPLACE VIEW v AS SELECT 1;\nALTER TABLE t ADD COLUMN IF NOT EXISTS c int, DROP COLUMN IF EXISTS d;\n" +
 			"INSERT INTO k VALUES (1) ON CONFLICT DO NOTHING;\nUPDATE t SET c = 1;",
 		nonTx:       true,
-		destructive: []string{ruleDropColumn},
+		destructive: []string{ruleDropColumn, ruleUpdateAll},
 	},
 	{
 		name: "statements a retry cannot repeat",
@@ -152,7 +179,7 @@ var analyzeCases = []analyzeCase{
 	{name: "backslash inside a statement", sql: "SELECT 1 \\gexec\nSELECT 2;", refusals: []string{ruleMetaCommand}},
 	{name: "dollar-quoted enum label used later warns", sql: "ALTER TYPE mood ADD VALUE $$ok$$;\nUPDATE person SET m = 'ok' WHERE id = 1;", lint: []string{ruleEnumValueUsed}},
 	{name: "standard_conforming_strings in a string is not a SET", sql: "SELECT 'SET standard_conforming_strings = off';"},
-	{name: "DO block body is opaque", sql: "DO $body$ BEGIN DROP TABLE t; END $body$;", lint: []string{ruleOpaqueBody}},
+	{name: "DO block body is opaque", sql: "DO $body$ BEGIN DROP TABLE t; END $body$;", destructive: []string{ruleDoBlock}, lint: []string{ruleOpaqueBody}},
 
 	// The header.
 	{name: "block comment before the directive ends the header", sql: "/* license */\n-- zentoris:txmode none\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a);", refusals: []string{ruleNonTransactional}, lint: []string{ruleDirectivePlace}},

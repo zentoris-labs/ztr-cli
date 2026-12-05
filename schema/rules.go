@@ -27,6 +27,16 @@ const (
 	ruleTruncate   = "truncate"
 	ruleDeleteAll  = "delete-without-where"
 	ruleColumnType = "column-type-change"
+	// Added later; the ids above keep their meaning.
+	ruleDropCascade   = "drop-cascade"
+	ruleDropExtension = "drop-extension"
+	ruleDropOwned     = "drop-owned"
+	ruleDropMatView   = "drop-materialized-view"
+	ruleDropSequence  = "drop-sequence"
+	ruleDropDatabase  = "drop-database"
+	ruleUpdateAll     = "update-without-where"
+	ruleTypeAttribute = "type-attribute-change"
+	ruleDoBlock       = "do-block"
 
 	// Hazards: the statement holds a lock that can block the application.
 	ruleIndexLocks          = "create-index-locks"
@@ -56,6 +66,8 @@ var allRules = []string{
 	ruleNonTransactional, ruleTxControl, ruleMetaCommand, ruleCopyStdin, ruleStringsSetting,
 	ruleSessionSetting, ruleHeaderChar, ruleOrder, ruleChanged, ruleLimits,
 	ruleDropTable, ruleDropSchema, ruleDropColumn, ruleTruncate, ruleDeleteAll, ruleColumnType,
+	ruleDropCascade, ruleDropExtension, ruleDropOwned, ruleDropMatView, ruleDropSequence,
+	ruleDropDatabase, ruleUpdateAll, ruleTypeAttribute, ruleDoBlock,
 	ruleIndexLocks, ruleDropIndexLocks, ruleReindexLocks, ruleConstraintValidates,
 	ruleConstraintIndex, ruleTypeRewrite, ruleSetNotNull, ruleTableRewrite, ruleRefreshLocks,
 	ruleExplicitLock,

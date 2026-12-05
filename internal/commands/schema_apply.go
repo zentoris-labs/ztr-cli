@@ -26,8 +26,9 @@ func newSchemaApplyCmd() *cobra.Command {
 			"second run applies nothing. It is the Apply of the exported schema package. It prints the\n" +
 			"run's result as JSON and exits non-zero unless the verdict is \"applied\" or \"up-to-date\".\n" +
 			"Progress lines go to stderr.\n\n" +
-			"A pending file that deletes or may rewrite data (DROP, TRUNCATE, an unqualified DELETE,\n" +
-			"a column type change, ...) is applied only with --allow-destructive. The run is all or\n" +
+			"A pending file that deletes or may rewrite data (DROP TABLE, DROP SCHEMA, any DROP ...\n" +
+			"CASCADE, TRUNCATE, a DELETE or UPDATE without WHERE, a column type change, a DO block,\n" +
+			"...) is applied only with --allow-destructive. The run is all or\n" +
 			"nothing: when a destructive file is not allowed, no file is applied, not even the\n" +
 			"additive files before it. An empty database is the exception: it gets every file,\n" +
 			"destructive ones included, without the flag.\n\n" +
