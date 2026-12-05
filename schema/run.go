@@ -157,13 +157,22 @@ type runner struct {
 	stmt int
 }
 
+// atLeastMillisecond rounds a positive lock timeout below a millisecond up to one: the
+// server takes whole milliseconds, and 0 would turn lock_timeout off.
+func atLeastMillisecond(d time.Duration) time.Duration {
+	if d > 0 && d < time.Millisecond {
+		return time.Millisecond
+	}
+	return d
+}
+
 func (r *runner) settings() {
 	r.lockTimeout, r.maxAttempts, r.backoff, r.lockPoll = defaultLockTimeout, defaultMaxAttempts, defaultBackoff, defaultLockPoll
 	r.keepAliveEvery = defaultKeepAlive
-	r.concurrentLockTimeout = cmp.Or(r.in.ConcurrentLockTimeout, defaultConcurrentLockTimeout)
+	r.concurrentLockTimeout = atLeastMillisecond(cmp.Or(r.in.ConcurrentLockTimeout, defaultConcurrentLockTimeout))
 	if h := r.in.hooks; h != nil {
 		if h.lockTimeout > 0 {
-			r.lockTimeout = h.lockTimeout
+			r.lockTimeout = atLeastMillisecond(h.lockTimeout)
 		}
 		if h.maxAttempts > 0 {
 			r.maxAttempts = h.maxAttempts
@@ -242,8 +251,8 @@ func (r *runner) validate() bool {
 	if bad > 0 {
 		errs = append(errs, RunError{Message: fmt.Sprintf("%d file names are not valid migration names: %s", bad, checkName("."))})
 	}
-	if in.ConcurrentLockTimeout < 0 || in.ConcurrentLockTimeout > maxConcurrentLockTimeout {
-		errs = append(errs, RunError{Message: fmt.Sprintf("the concurrent lock timeout must be 0 to %dms", maxConcurrentLockTimeout.Milliseconds())})
+	if msg := checkConcurrentLockTimeout(in.ConcurrentLockTimeout); msg != "" {
+		errs = append(errs, RunError{Message: msg})
 	}
 	if in.Adopt != nil && in.Baseline != "" {
 		errs = append(errs, RunError{Message: "adopt and baseline exclude each other"})
@@ -266,6 +275,15 @@ func (r *runner) validate() bool {
 		return false
 	}
 	return true
+}
+
+// checkConcurrentLockTimeout explains why d is not a valid concurrent lock timeout, or
+// returns "".
+func checkConcurrentLockTimeout(d time.Duration) string {
+	if d < 0 || d > maxConcurrentLockTimeout {
+		return fmt.Sprintf("the concurrent lock timeout must be 0 to %dms", maxConcurrentLockTimeout.Milliseconds())
+	}
+	return ""
 }
 
 // splitTable splits "<schema>.<table>" into its two plain identifiers.
@@ -760,16 +778,17 @@ func (r *runner) setTimeouts(ctx context.Context, local bool, lockMs, stmtMs int
 }
 
 // runStatement runs one migration statement with the timeouts pinned first: the run's,
-// the statement's own where it has them (a declarative statement), or for a concurrent
-// index statement without its own lock timeout the run's concurrent lock timeout, set for
-// the transaction (inTx) or the session. After a statement that had other limits than
-// the run's, the run's are set again, so they bound only that statement - not the next
-// one, nor the runner's own SQL after it (the ledger write, the catalog hash, the COMMIT).
+// the statement's own where it has them (a declarative statement), and for a concurrent
+// index statement a lock timeout of at least the run's concurrent lock timeout (the larger
+// of that and its own), set for the transaction (inTx) or the session. After a statement
+// that had other limits than the run's, the run's are set again, so they bound only that
+// statement - not the next one, nor the runner's own SQL after it (the ledger write, the
+// catalog hash, the COMMIT).
 func (r *runner) runStatement(ctx context.Context, file string, k int, s Statement, inTx bool) error {
 	lockMs := cmp.Or(s.lockTimeoutMs, r.lockTimeout.Milliseconds())
-	long := s.lockTimeoutMs == 0 && concurrentIndex(s.tokens)
+	long := concurrentIndex(s.tokens)
 	if long {
-		lockMs = r.concurrentLockTimeout.Milliseconds()
+		lockMs = max(s.lockTimeoutMs, r.concurrentLockTimeout.Milliseconds())
 	}
 	own := s.timeoutMs > 0 || s.lockTimeoutMs > 0 || long
 	if own {
@@ -784,15 +803,21 @@ func (r *runner) runStatement(ctx context.Context, file string, k int, s Stateme
 	start := time.Now()
 	stop := func() {}
 	if long {
-		stop = r.whileRunning(file, k+1)
+		stop = r.whileRunning(file, k+1, lockMs)
 	}
 	_, _, err := execParams(ctx, r.pc, s.SQL) // the file's own statement: its errors are the file's
 	stop()
 	if err != nil {
+		elapsed := time.Since(start)
 		if long {
-			return longWaitLimit(ctx, err, lockMs, time.Since(start))
+			// Its own statement timeout keeps its message; a lock wait is final.
+			var limit *limitError
+			if timeout := statementLimit(ctx, err, Statement{timeoutMs: s.timeoutMs}, elapsed); errors.As(timeout, &limit) {
+				return timeout
+			}
+			return longWaitLimit(ctx, err, lockMs, elapsed)
 		}
-		return statementLimit(ctx, err, s, time.Since(start))
+		return statementLimit(ctx, err, s, elapsed)
 	}
 	if own {
 		return r.pinTimeouts(ctx, inTx)
@@ -807,7 +832,7 @@ var longWaitEvery = time.Minute
 // whileRunning reports in the log, once the statement has run for the run's lock timeout
 // and then every longWaitEvery, that statement stmt of file is still running, so a long
 // wait for older transactions stays visible. The returned func stops the reports.
-func (r *runner) whileRunning(file string, stmt int) (stop func()) {
+func (r *runner) whileRunning(file string, stmt int, lockMs int64) (stop func()) {
 	start := time.Now()
 	done := make(chan struct{})
 	finished := make(chan struct{})
@@ -821,7 +846,7 @@ func (r *runner) whileRunning(file string, stmt int) (stop func()) {
 				return
 			case <-t.C:
 				r.logf("%s statement %d is still running after %s; a concurrent index statement also waits for older transactions in the database to end, up to %s per wait",
-					file, stmt, time.Since(start).Round(100*time.Millisecond), r.concurrentLockTimeout)
+					file, stmt, time.Since(start).Round(100*time.Millisecond), time.Duration(lockMs)*time.Millisecond)
 				t.Reset(longWaitEvery)
 			}
 		}

@@ -997,3 +997,23 @@ func TestApplyConcurrentBuildOutwaitsAnUnrelatedSnapshot(t *testing.T) {
 		t.Fatalf("log does not report the long wait:\n%s", r.log)
 	}
 }
+
+// A concurrent lock timeout below a millisecond is one millisecond, never 0, which would
+// turn lock_timeout off and let the build wait without a bound.
+func TestApplySubMillisecondConcurrentLockTimeout(t *testing.T) {
+	d := newTestDB(t)
+	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
+	d.exec(`INSERT INTO t SELECT g, 'a', 'b' FROM generate_series(1, 1000) g`)
+	hold := 5 * time.Second
+	ended := d.holdSnapshot(hold)
+	set := files("001_t.sql", createT, "002_i.sql", noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);")
+	r := d.apply(ApplyInput{Files: set, ConcurrentLockTimeout: 500 * time.Microsecond})
+	wantVerdict(t, r, VerdictFailed)
+	wantEqual(t, "errors", r.res.Errors, []RunError{{SQLState: "55P03", Condition: "lock_not_available", File: "002_i.sql", Statement: 1,
+		Message: "the statement exceeded its lock timeout of 1ms"}})
+	select {
+	case <-ended:
+		t.Fatalf("the run waited for the reader to end")
+	default:
+	}
+}

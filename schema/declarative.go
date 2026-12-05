@@ -45,9 +45,11 @@ type DeclarativeStatement struct {
 	// one. A statement that runs longer fails its step.
 	TimeoutMs int64 `json:"timeoutMs,omitempty"`
 	// LockTimeoutMs bounds how long the statement waits for each lock (its
-	// lock_timeout), in milliseconds; 0 means the run's own (for a concurrent index
-	// statement, the default of ApplyInput.ConcurrentLockTimeout). A statement that waits
-	// longer fails as a lock timeout, which the run retries like any other.
+	// lock_timeout), in milliseconds; 0 means the run's own. A statement that waits longer
+	// fails as a lock timeout, which the run retries like any other. A concurrent index
+	// statement (see ApplyInput.ConcurrentLockTimeout) waits under the larger of this and
+	// DeclarativeInput.ConcurrentLockTimeout instead, and a wait that runs out fails it
+	// without another attempt.
 	LockTimeoutMs int64 `json:"lockTimeoutMs,omitempty"`
 }
 
@@ -83,6 +85,10 @@ type DeclarativeInput struct {
 	RunID string
 	// Log receives one line per event, as ApplyInput.Log.
 	Log io.Writer
+	// ConcurrentLockTimeout is the lock_timeout of a concurrent index statement, as
+	// ApplyInput.ConcurrentLockTimeout; zero means ten minutes. A statement's own
+	// LockTimeoutMs raises it for that statement, never lowers it.
+	ConcurrentLockTimeout time.Duration
 
 	hooks *applyHooks
 }
@@ -235,7 +241,7 @@ type parsedStep struct {
 // fails its step.
 func ApplyDeclarative(ctx context.Context, db *sql.DB, in DeclarativeInput) (Result, error) {
 	start := time.Now()
-	r := &runner{in: ApplyInput{Approval: in.Approval, Approved: in.Approved, RunID: in.RunID, Log: in.Log, hooks: in.hooks},
+	r := &runner{in: ApplyInput{Approval: in.Approval, Approved: in.Approved, RunID: in.RunID, Log: in.Log, ConcurrentLockTimeout: in.ConcurrentLockTimeout, hooks: in.hooks},
 		res: Result{
 			Format: ResultFormat, Steps: []StepResult{}, Pending: []PendingStep{},
 			Notes: []Finding{}, Errors: []RunError{},
@@ -266,6 +272,9 @@ func (r *runner) validateDeclarative() bool {
 	case ApproveAll, ApproveAdditiveOnly, ApproveNone:
 	default:
 		errs = append(errs, RunError{Message: "the approval rule must be all, additive-only or none"})
+	}
+	if msg := checkConcurrentLockTimeout(in.ConcurrentLockTimeout); msg != "" {
+		errs = append(errs, RunError{Message: msg})
 	}
 	ns, err := ownedNamespaces(in.Namespaces)
 	if err != nil {

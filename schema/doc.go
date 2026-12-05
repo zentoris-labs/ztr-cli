@@ -328,10 +328,11 @@
 // the difference. Each stored statement (DeclarativeStatement) may carry its own
 // statement and lock timeouts, in milliseconds; they bound only that statement - set
 // for its transaction, or for its own session when it runs alone - and the run's apply
-// to every other (a concurrent index statement without its own lock timeout gets the
-// default concurrent one, see Apply). A statement past its timeout fails its step (SQLSTATE 57014, the
-// message naming the timeout); one past its lock timeout fails as a lock timeout,
-// retried like any other. The limits are not part of a step's checksum, so a step
+// to every other. A concurrent index statement (see Apply) waits under the larger of its
+// own lock timeout and DeclarativeInput.ConcurrentLockTimeout, so a short one never cuts
+// its wait for older transactions. A statement past its timeout fails its step (SQLSTATE
+// 57014, the message naming the timeout); one past its lock timeout fails as a lock
+// timeout, retried like any other except a concurrent index statement's, which is final. The limits are not part of a step's checksum, so a step
 // resumes by position whatever its limits. A step whose statements all ran without
 // producing its version's hash is refused, not failed: a transactional one is rolled
 // back, any other stays partly applied, recorded as such, and every later run refuses it

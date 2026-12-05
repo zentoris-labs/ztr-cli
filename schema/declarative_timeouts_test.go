@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -201,6 +202,9 @@ func TestDeclarativeRunsAloneStatementHonoursItsLimits(t *testing.T) {
 		)
 		in.hooks = fastHooks()
 		in.hooks.maxAttempts = 1
+		// Bounds the cleanup drop of the INVALID index a failed build leaves while the
+		// blocker still holds its transaction open.
+		in.ConcurrentLockTimeout = time.Second
 		return in
 	}
 
@@ -214,6 +218,16 @@ func TestDeclarativeRunsAloneStatementHonoursItsLimits(t *testing.T) {
 		}
 		wantVerdict(t, r, VerdictApplied)
 		wantEqual(t, "settings", d.strings(`SELECT lock_ms || ' ' || stmt_ms FROM public.probe`), []string{"200 0"})
+	})
+
+	t.Run("over its timeout without its own lock timeout", func(t *testing.T) {
+		d := newTestDB(t)
+		wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+		blocker(d)
+		r := d.declare(lineage(0, 300))
+		wantVerdict(t, r, VerdictFailed)
+		wantEqual(t, "error", r.res.Errors[0], RunError{SQLState: "57014", Condition: "query_canceled", File: "v2", Statement: 2,
+			Message: "the statement exceeded its timeout of 300ms"})
 	})
 
 	t.Run("over its timeout", func(t *testing.T) {
@@ -348,4 +362,76 @@ END$f$`)
 	wantVerdict(t, r, VerdictFailed)
 	e := r.res.Errors[0]
 	wantEqual(t, "error", [4]string{e.SQLState, e.File, fmt.Sprint(e.Statement), e.Message}, [4]string{"55P03", "v2", "2", ""})
+}
+
+// holdSnapshot opens a REPEATABLE READ transaction on another session whose snapshot,
+// taken by reading pg_class, never touches the migrated tables, and commits it after
+// hold. The returned channel is closed once it has committed.
+func (d *testDB) holdSnapshot(hold time.Duration) (ended <-chan struct{}) {
+	d.t.Helper()
+	reader, err := d.other.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	d.t.Cleanup(func() { _ = reader.Rollback() })
+	if _, err := reader.Exec(`SELECT count(*) FROM pg_class`); err != nil {
+		d.t.Fatal(err)
+	}
+	done := make(chan struct{})
+	timer := time.AfterFunc(hold, func() { _ = reader.Commit(); close(done) })
+	d.t.Cleanup(func() { timer.Stop() })
+	return done
+}
+
+// A concurrent index statement that carries its own short lock timeout - as every CREATE
+// INDEX CONCURRENTLY a schema compiler emits may - still outwaits an unrelated old
+// snapshot: it waits under the larger of its own and the run's concurrent lock timeout.
+func TestDeclarativeConcurrentBuildOutwaitsAnUnrelatedSnapshot(t *testing.T) {
+	f := fixture(t)
+	d := newTestDB(t)
+	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+	d.exec(`INSERT INTO public.orders SELECT g, 'n' FROM generate_series(1, 1000) g`)
+	index := "CREATE INDEX CONCURRENTLY orders_note ON public.orders (note)"
+	in := timedLineage(t, f, []string{index}, DeclarativeStatement{SQL: index, LockTimeoutMs: 200})
+	in.hooks = fastHooks() // the run's lock_timeout is 200ms, the statement's own too
+	in.ConcurrentLockTimeout = 30 * time.Second
+	hold := 10 * in.hooks.lockTimeout
+	ended := d.holdSnapshot(hold)
+	start := time.Now()
+	r := d.declare(in)
+	took := time.Since(start)
+	wantVerdict(t, r, VerdictApplied)
+	select {
+	case <-ended:
+	default:
+		t.Fatalf("the run ended after %s, before the reader did", took)
+	}
+	if took < hold {
+		t.Fatalf("the run took %s; it cannot finish before the reader ends after %s", took, hold)
+	}
+	wantEqual(t, "retries", r.res.Steps[0].Retries, 0)
+	if !strings.Contains(r.log, "statement 1 is still running after") {
+		t.Fatalf("log does not report the long wait:\n%s", r.log)
+	}
+}
+
+// DeclarativeInput.ConcurrentLockTimeout bounds each wait of a concurrent index
+// statement: one that runs out fails the statement without another attempt.
+func TestDeclarativeConcurrentLockTimeout(t *testing.T) {
+	f := fixture(t)
+	d := newTestDB(t)
+	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+	d.exec(`INSERT INTO public.orders SELECT g, 'n' FROM generate_series(1, 1000) g`)
+	index := "CREATE INDEX CONCURRENTLY orders_note ON public.orders (note)"
+	in := timedLineage(t, f, []string{index}, DeclarativeStatement{SQL: index, LockTimeoutMs: 200})
+	in.hooks = fastHooks()
+	in.ConcurrentLockTimeout = 500 * time.Millisecond
+	d.holdSnapshot(30 * time.Second)
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictFailed)
+	wantEqual(t, "error", r.res.Errors[0], RunError{SQLState: "55P03", Condition: "lock_not_available", File: "v2", Statement: 1,
+		Message: "the statement exceeded its lock timeout of 500ms"})
+	if strings.Contains(r.log, "retrying") {
+		t.Fatalf("the run retried a final wait:\n%s", r.log)
+	}
 }
