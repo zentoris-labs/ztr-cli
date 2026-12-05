@@ -123,6 +123,9 @@ var analyzeCases = []analyzeCase{
 		"WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) CYCLE n SET is_cycle USING path UPDATE t SET c = 1;\n" +
 		"WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) CYCLE n SET is_cycle TO true DEFAULT false USING path UPDATE t SET c = 1;",
 		destructive: []string{ruleUpdateAll, ruleUpdateAll, ruleUpdateAll}},
+	{name: "UPDATE after a WITH inside parentheses", sql: "COPY (WITH x AS (SELECT 1) UPDATE t SET c = 1 RETURNING id) TO STDOUT;\n" +
+		"WITH outer_q AS (WITH x AS (SELECT 1) UPDATE t SET c = 2 RETURNING id) SELECT * FROM outer_q;",
+		destructive: []string{ruleUpdateAll, ruleUpdateAll}},
 	{name: "UPDATE as a keyword after a WITH is not an UPDATE", sql: "WITH x AS (SELECT 1) SELECT * FROM t FOR UPDATE;\nWITH x AS (SELECT 1) SELECT * FROM t FOR NO KEY UPDATE OF t;\n" +
 		"WITH x AS (SELECT 1 AS id) INSERT INTO t SELECT id FROM x ON CONFLICT (id) DO UPDATE SET c = 1;\n" +
 		"WITH x AS (SELECT 1 AS id) UPDATE t SET c = 1 WHERE id IN (SELECT id FROM x);"},

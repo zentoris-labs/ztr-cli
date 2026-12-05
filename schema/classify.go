@@ -615,7 +615,8 @@ func body(w words) int {
 // unqualifiedUpdate reports whether an UPDATE command in the statement has no WHERE
 // clause at its own depth: the statement's own UPDATE (also after EXPLAIN or PREPARE ...
 // AS), one in a parenthesized query (a WITH query, COPY (...)), or one at the top level
-// of a WITH statement - after its queries and any SEARCH or CYCLE clause. An UPDATE
+// of a query that starts with WITH, the statement or a parenthesized one - after its
+// queries and any SEARCH or CYCLE clause. An UPDATE
 // keyword anywhere else is not a command (FOR [NO KEY] UPDATE, DO UPDATE, ON UPDATE, OR
 // UPDATE, GRANT ... UPDATE, THEN UPDATE of a MERGE, which mergeChanges counts), and a
 // CREATE of a rule, trigger, function, procedure or policy defines an UPDATE without
@@ -625,17 +626,22 @@ func unqualifiedUpdate(w words) bool {
 	if b < 0 {
 		return false
 	}
-	depth := make([]int, len(w))
-	for i, d := 0, 0; i < len(w); i++ {
-		if w[i].kind == tokRParen {
-			d--
+	// withLevel[i]: token i sits at the top level of a query that starts with WITH - the
+	// statement's body, or a parenthesized query such as COPY (WITH ... UPDATE ...).
+	withLevel := make([]bool, len(w))
+	stack := []bool{false}
+	for i := range w {
+		switch {
+		case i == b:
+			stack[len(stack)-1] = w.up(b) == "WITH"
+		case w[i].kind == tokRParen && len(stack) > 1:
+			stack = stack[:len(stack)-1]
 		}
-		depth[i] = d
+		withLevel[i] = stack[len(stack)-1]
 		if w[i].kind == tokLParen {
-			d++
+			stack = append(stack, w.up(i+1) == "WITH")
 		}
 	}
-	with := w.up(b) == "WITH"
 	command := func(i int) bool {
 		if w.up(i) != "UPDATE" || i < b {
 			return false
@@ -647,7 +653,7 @@ func unqualifiedUpdate(w words) bool {
 		case "FOR", "KEY", "DO", "THEN", "OR", "ON", "OF":
 			return false
 		}
-		return with && depth[i] == depth[b]
+		return withLevel[i]
 	}
 	return unqualified(w, command)
 }
