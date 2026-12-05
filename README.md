@@ -335,7 +335,10 @@ A concurrent index statement in a `-- zentoris:txmode none` file (`CREATE INDEX 
 `REINDEX ... CONCURRENTLY`, `DROP INDEX CONCURRENTLY`) blocks no reads or writes, but it waits for
 every older transaction in the database - a long report or a backup too. It may wait up to ten
 minutes for each, where every other statement gives up a lock wait after three seconds and is
-retried; `apply` prints a progress line while it waits, and fails the file when a wait runs out.
+retried; `apply` prints a progress line while it waits, and fails the file when a wait runs out
+(a backup that runs longer than ten minutes fails it). One statement may wait several times - for
+the table's writers, before it validates the index, and once for each older transaction in turn -
+so its total time has no fixed bound; interrupt `apply` to stop it.
 
 ## Building from source
 

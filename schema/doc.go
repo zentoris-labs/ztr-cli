@@ -218,8 +218,10 @@
 // REINDEX ... CONCURRENTLY, DROP INDEX CONCURRENTLY, and the run's own drop of an INVALID
 // index) blocks no reads or writes while it waits, but must wait for every older
 // transaction in the database, so it runs under a much longer lock_timeout,
-// ApplyInput.ConcurrentLockTimeout (ten minutes by default), is reported in the log while
-// it keeps running, and fails without another attempt when a wait runs out. Statements go through the extended query protocol, one
+// ApplyInput.ConcurrentLockTimeout (ten minutes by default) for each wait, is reported in
+// the log while it keeps running, and fails without another attempt when a wait runs out.
+// One statement may wait several times (for the table's writers, before it validates the
+// index, for each older snapshot in turn), so only the context bounds its total time. Statements go through the extended query protocol, one
 // command each. Ledger writes run after SET CONSTRAINTS ALL IMMEDIATE, so deferred
 // triggers fire under the file's own settings, and then with search_path pg_catalog as
 // the role the unit's session started as - which is also the role that creates the

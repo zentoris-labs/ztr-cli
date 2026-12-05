@@ -25,7 +25,10 @@ var ErrInvalidURL = errors.New("schema: invalid connection URL or PG* setting")
 // The URL must use the postgres:// or postgresql:// scheme; libpq key=value connection
 // strings are not accepted. Leading and trailing whitespace is ignored. Fields the URL
 // leaves out take libpq's defaults, including the PG* environment variables (PGHOST,
-// PGUSER, ...), as with any libpq client.
+// PGUSER, ...), as with any libpq client. Without sslmode (in the URL or PGSSLMODE) the
+// connection uses sslmode=prefer: TLS without a certificate check, and a silent fallback
+// to an unencrypted connection. Set sslmode=verify-full (with sslrootcert when the
+// server's CA is not a system one) for any database not on the local machine.
 //
 // Percent-encode reserved characters in the password and in a socket path: an '@' is
 // accepted only as the single separator between the user information and the host, so a

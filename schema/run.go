@@ -57,7 +57,8 @@ import (
 // DROP INDEX CONCURRENTLY, and the run's own drop of an INVALID index - takes only a
 // SHARE UPDATE EXCLUSIVE lock, which blocks no reads or writes, but waits for every
 // transaction in the database older than its build, a backup included. It runs under the
-// longer in.ConcurrentLockTimeout (ten minutes unless set) instead; the log reports it
+// longer in.ConcurrentLockTimeout (ten minutes unless set) instead, per wait: one
+// statement may wait several times, so only ctx bounds its total time. The log reports it
 // while it keeps running, and a wait that runs out fails the statement without another
 // attempt. ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY keeps the short timeout: it
 // takes an ACCESS EXCLUSIVE lock on the partition.

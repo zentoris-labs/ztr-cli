@@ -85,9 +85,11 @@ type ApplyInput struct {
 	// only a SHARE UPDATE EXCLUSIVE lock on their table: CREATE INDEX CONCURRENTLY,
 	// REINDEX ... CONCURRENTLY, DROP INDEX CONCURRENTLY, and the run's own cleanup drop
 	// of an INVALID index. Such a statement blocks no reads or writes while it waits, but
-	// it waits for every older transaction in the database, so its wait is bounded by this
-	// instead of the run's short lock_timeout. A wait that runs out fails the statement
-	// without another attempt. Zero means ten minutes; the largest value is 2147483647ms.
+	// it waits for every older transaction in the database, so each of its waits is bounded by
+	// this instead of the run's short lock_timeout. It bounds each wait, not the statement: one
+	// statement may wait several times, so only ctx bounds its total time. A wait that
+	// runs out fails the statement without another attempt. Zero means ten minutes; a
+	// value below a millisecond is one millisecond; the largest is 2147483647ms.
 	ConcurrentLockTimeout time.Duration
 
 	hooks *applyHooks
@@ -126,11 +128,14 @@ type applyHooks struct {
 // the database whose snapshot is older than its build - a long report or a pg_dump
 // backup included, even one that never reads the table. Its lock request blocks no reads
 // or writes while it waits, so it gets far longer than the run's short lock_timeout: ten
-// minutes, long enough to outwait an ordinary long reader. lock_timeout bounds each wait
-// on its own. When one wait runs out, the statement fails without another attempt, so a
-// run that cannot finish the statement still ends: after at most about twice this long
-// for that statement (its wait, then one cleanup pass that may wait as long to drop the
-// INVALID index it left).
+// minutes per wait, long enough to outwait an ordinary long reader (a backup that runs
+// longer still fails the statement). lock_timeout bounds each wait on its own, and one
+// statement may wait several times - for the table's writers, again before it validates
+// the index, and once for each older snapshot in turn - and the cleanup that drops the
+// INVALID index a failed build left waits the same way. So no multiple of this value
+// bounds a statement's total time: each wait makes progress, the set of older
+// transactions is finite, and only the caller's context (its deadline or cancel) bounds
+// the whole run. A wait that runs out fails the statement without another attempt.
 const defaultConcurrentLockTimeout = 10 * time.Minute
 
 // Run defaults: a short lock_timeout, a bounded number of attempts and a capped
