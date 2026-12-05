@@ -2,6 +2,7 @@ package schema
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -642,7 +643,7 @@ func hazards(toks []token, created map[string]bool) []finding {
 			add(ruleReindexLocks, "REINDEX without CONCURRENTLY blocks writes while it rebuilds")
 		}
 	case "VACUUM":
-		if w.topLevel(1, "FULL") || optionOn(w, "FULL") {
+		if w.topLevel(1, "FULL") || optionMayBeOn(w, "FULL") {
 			add(ruleTableRewrite, "VACUUM FULL rewrites the table under an exclusive lock")
 		}
 	case "CLUSTER":
@@ -691,16 +692,85 @@ func hazards(toks []token, created map[string]bool) []finding {
 	return out
 }
 
-// optionOn reports whether the parenthesized option list right after a statement's first
-// keyword (VACUUM (FULL), REINDEX (CONCURRENTLY)) turns the option on.
-func optionOn(w words, option string) bool {
-	end := w.skipParens(1)
-	for i := 1; i < end; i++ {
-		if w.up(i) == option && w.up(i+1) != "FALSE" && w.up(i+1) != "OFF" {
-			return true
+// optionState is the value a parenthesized option list gives one boolean option.
+type optionState int
+
+const (
+	optAbsent  optionState = iota // the list does not name the option
+	optOn                         // the bare option, or true, on or 1
+	optOff                        // false, off or 0
+	optInvalid                    // any other value: the server rejects the statement
+)
+
+// option reads a boolean option from the parenthesized option list right after a
+// statement's first keyword (VACUUM (FULL), REINDEX (CONCURRENTLY)) the way PostgreSQL
+// does: the bare option, TRUE, ON and the integer 1 are on; FALSE, OFF and the integer 0
+// are off; a 'string' or a "quoted name" holding true, on, false or off (in any case)
+// counts as that word; the last occurrence wins. Any other value, yes and no included, is
+// optInvalid: the server refuses the statement with "requires a Boolean value", so it
+// never runs. Each caller decides that case conservatively for its own question.
+func option(w words, name string) optionState {
+	if len(w) < 2 || w[1].kind != tokLParen {
+		return optAbsent
+	}
+	list := w[2:w.skipParens(1)]
+	if n := len(list); n > 0 && list[n-1].kind == tokRParen {
+		list = list[:n-1] // a list left open runs to the statement's end
+	}
+	state := optAbsent
+	for _, c := range list.clauses(0) {
+		if c.up(0) != name {
+			continue
+		}
+		state = optInvalid
+		switch v := c[1:]; {
+		case len(v) == 0:
+			state = optOn
+		case len(v) == 1:
+			state = boolValue(v[0])
 		}
 	}
-	return false
+	return state
+}
+
+// boolValue reads one option value token as PostgreSQL's defGetBoolean does.
+func boolValue(t token) optionState {
+	var text string
+	switch t.kind {
+	case tokWord:
+		text = t.up
+	case tokString, tokIdent, tokDollar:
+		text = strings.ToUpper(t.value)
+	case tokNumber:
+		n, err := strconv.ParseInt(t.up, 0, 64)
+		switch {
+		case err != nil:
+			return optInvalid
+		case n == 0:
+			return optOff
+		case n == 1:
+			return optOn
+		}
+		return optInvalid
+	}
+	switch text {
+	case "TRUE", "ON":
+		return optOn
+	case "FALSE", "OFF":
+		return optOff
+	}
+	return optInvalid
+}
+
+// optionOn reports whether the option list turns the option on. A value the server
+// rejects does not: the statement never runs, so it never runs concurrently, for example.
+func optionOn(w words, name string) bool { return option(w, name) == optOn }
+
+// optionMayBeOn reports whether the option list may turn the option on: on, or a value
+// the server rejects, so a hazard warning still names a statement whose value is wrong.
+func optionMayBeOn(w words, name string) bool {
+	st := option(w, name)
+	return st == optOn || st == optInvalid
 }
 
 // isConstraintStart reports whether an ADD action at index i adds a table constraint

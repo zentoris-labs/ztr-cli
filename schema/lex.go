@@ -31,7 +31,8 @@ type token struct {
 	start int
 	end   int
 	line  int
-	// up is the upper-cased text of a tokWord, or the one byte of a punctuation token.
+	// up is the upper-cased text of a tokWord or a tokNumber, or the one byte of a
+	// punctuation token.
 	up string
 	// value is the decoded content of a tokString or tokIdent, or the body of a tokDollar.
 	value string
@@ -181,7 +182,7 @@ func lex(src string) ([]token, []comment, error) {
 			for j < n && (isIdentChar(src[j]) || src[j] == '.') && src[j] != '$' {
 				j++
 			}
-			emit(tokNumber, i, j, line)
+			toks = append(toks, token{kind: tokNumber, start: i, end: j, line: line, up: strings.ToUpper(src[i:j])})
 			i = j
 		default:
 			kind := tokOp
