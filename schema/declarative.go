@@ -93,7 +93,7 @@ type LineageResult struct {
 	// when it refused a step because of the schema it found.
 	Live *CatalogHash `json:"live,omitempty"`
 	// Match is one of the Lineage constants.
-	Match string `json:"match"`
+	Match LineageMatch `json:"match"`
 	// Version is the version the database matched, or the one whose step it resumed.
 	Version string `json:"version,omitempty"`
 	// ForkPoint is, for a diverged database, the last version its line shares with the
@@ -101,23 +101,27 @@ type LineageResult struct {
 	ForkPoint string `json:"forkPoint,omitempty"`
 }
 
-// Lineage matches: how the database's hash relates to the target.
+// LineageMatch says how the database's hash relates to the target: one of the Lineage
+// constants. A later version may add a value.
+type LineageMatch string
+
+// Lineage matches.
 const (
 	// LineageTarget: the database is at the target; nothing runs.
-	LineageTarget = "target"
+	LineageTarget LineageMatch = "target"
 	// LineageAncestor: the database is at an ancestor; the later steps run in order.
-	LineageAncestor = "ancestor"
+	LineageAncestor LineageMatch = "ancestor"
 	// LineageDescendant: the database is ahead of the target (an application rolled
 	// back); nothing runs and the result notes it.
-	LineageDescendant = "descendant"
+	LineageDescendant LineageMatch = "descendant"
 	// LineageDiverged: the database is at a version of another line; refused.
-	LineageDiverged = "diverged"
+	LineageDiverged LineageMatch = "diverged"
 	// LineageNone: the database matches no version; refused as drift.
-	LineageNone = "none"
+	LineageNone LineageMatch = "none"
 	// LineageEmpty: an empty database; the create script runs.
-	LineageEmpty = "empty"
+	LineageEmpty LineageMatch = "empty"
 	// LineageResuming: a step was partly applied; the run finishes it first.
-	LineageResuming = "resuming"
+	LineageResuming LineageMatch = "resuming"
 )
 
 // Ledger kinds of a declarative schema.
@@ -552,7 +556,7 @@ func (r *runner) declarativeSession(ctx context.Context) {
 			r.res.EmptyDatabase = true
 			r.logf("empty database: the create script of %s runs", d.target.Ref)
 			pending = []declPending{{
-				pendingStep: pendingStep{mig: Migration{Name: ledgerName(kindDeclarativeCreate, d.target.Ref, r.in.RunID), Checksum: d.create.checksum,
+				pendingStep: pendingStep{mig: migration{Name: ledgerName(kindDeclarativeCreate, d.target.Ref, r.in.RunID), Checksum: d.create.checksum,
 					Transactional: d.create.transactional, Statements: d.create.stmts}, destructive: d.create.destructive},
 				display: "create:" + d.target.Ref, kind: kindDeclarativeCreate, version: d.target,
 			}}
@@ -676,9 +680,9 @@ func (r *runner) declarativeSession(ctx context.Context) {
 		begin := time.Now()
 		r.kind = p.kind
 		v := p.version
-		r.afterStep = func(ctx context.Context, m Migration) error { return r.recordVersion(ctx, v) }
+		r.afterStep = func(ctx context.Context, m migration) error { return r.recordVersion(ctx, v) }
 		if !p.mig.Transactional {
-			r.afterProgress = func(ctx context.Context, m Migration, done int) error { return r.recordProgress(ctx, m.Name, done) }
+			r.afterProgress = func(ctx context.Context, m migration, done int) error { return r.recordProgress(ctx, m.Name, done) }
 		}
 		var err error
 		if p.mig.Transactional {
@@ -754,7 +758,7 @@ func (r *runner) renameFile(ledgerName, display string) {
 // match relates the live hash to the lineage: the target first, then the latest
 // ancestor with that hash, then a descendant, then a version of another line (with the
 // last version its line shares with the target's).
-func (d *declarative) match(live CatalogHash) (string, *declVersion, *declVersion) {
+func (d *declarative) match(live CatalogHash) (LineageMatch, *declVersion, *declVersion) {
 	if d.target.Hash == live {
 		return LineageTarget, d.target, nil
 	}
@@ -797,7 +801,7 @@ func (r *runner) stepsAfter(v *declVersion) []declPending {
 		w := chain[i]
 		parent := chain[i-1].Hash
 		out = append(out, declPending{
-			pendingStep: pendingStep{mig: Migration{Name: ledgerName(kindDeclarativeStep, w.Ref, r.in.RunID), Checksum: w.step.checksum,
+			pendingStep: pendingStep{mig: migration{Name: ledgerName(kindDeclarativeStep, w.Ref, r.in.RunID), Checksum: w.step.checksum,
 				Transactional: w.step.transactional, Statements: w.step.stmts}, destructive: w.step.destructive},
 			display: w.Ref, kind: kindDeclarativeStep, version: w, parent: &parent, parentRef: chain[i-1].Ref,
 		})
@@ -832,7 +836,7 @@ func (r *runner) resumePlan(row *ledgerRow) (declPending, bool) {
 		return declPending{}, false
 	}
 	p := declPending{
-		pendingStep: pendingStep{mig: Migration{Name: row.name, Checksum: step.checksum, Transactional: false, Statements: step.stmts},
+		pendingStep: pendingStep{mig: migration{Name: row.name, Checksum: step.checksum, Transactional: false, Statements: step.stmts},
 			destructive: step.destructive, resumed: true, done: row.done, leftover: row.leftover, newChecksum: row.checksum != step.checksum},
 		display: display, kind: row.kind, version: v,
 	}

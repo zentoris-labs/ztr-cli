@@ -426,9 +426,9 @@ func TestApplyTwoRunsShareAOneConnectionHandle(t *testing.T) {
 			out <- res
 		}()
 	}
-	verdicts := []string{(<-out).Verdict, (<-out).Verdict}
+	verdicts := []Verdict{(<-out).Verdict, (<-out).Verdict}
 	slices.Sort(verdicts)
-	wantEqual(t, "verdicts", verdicts, []string{VerdictApplied, VerdictUpToDate})
+	wantEqual(t, "verdicts", verdicts, []Verdict{VerdictApplied, VerdictUpToDate})
 
 	// A run that cannot get the handle's one connection fails at its own deadline.
 	started := make(chan struct{})
@@ -482,7 +482,7 @@ func (d *testDB) outcome(r run, rel string) string {
 	for _, e := range r.res.Errors {
 		codes = append(codes, e.SQLState)
 	}
-	return r.res.Verdict + " [" + strings.Join(codes, " ") + "] " + strings.Join(d.strings(`SELECT n.nspname || '/' ||
+	return string(r.res.Verdict) + " [" + strings.Join(codes, " ") + "] " + strings.Join(d.strings(`SELECT n.nspname || '/' ||
 	CASE WHEN c.relowner = (SELECT oid FROM pg_roles WHERE rolname = session_user) THEN 'session_user' ELSE pg_get_userbyid(c.relowner) END
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = $1`, rel), ",")
 }

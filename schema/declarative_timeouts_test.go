@@ -55,7 +55,7 @@ func TestDeclarativeStatementTimeout(t *testing.T) {
 		name    string
 		sleep   string
 		timeout int64
-		want    string
+		want    Verdict
 	}{
 		{"over", "0.5", 100, VerdictFailed},
 		{"under", "0.05", 2000, VerdictApplied},

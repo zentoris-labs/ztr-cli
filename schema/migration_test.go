@@ -308,7 +308,7 @@ func TestRefusedNameIsNotEchoed(t *testing.T) {
 	if rep.Name != "" || !rep.Refused {
 		t.Errorf("report = %+v", rep)
 	}
-	if _, err := ParseMigration(name, []byte("SELECT 1;")); err == nil || strings.Contains(err.Error(), name) {
+	if _, err := parseMigration(name, []byte("SELECT 1;")); err == nil || strings.Contains(err.Error(), name) {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -323,9 +323,9 @@ func TestChecksum(t *testing.T) {
 }
 
 func TestParseMigration(t *testing.T) {
-	m, err := ParseMigration("002_x.sql", []byte(noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a);\nANALYZE t;"))
+	m, err := parseMigration("002_x.sql", []byte(noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a);\nANALYZE t;"))
 	if err != nil {
-		t.Fatalf("ParseMigration: %v", err)
+		t.Fatalf("parseMigration: %v", err)
 	}
 	if m.Transactional || len(m.Statements) != 2 || !m.Statements[0].RunsAlone || m.Statements[1].RunsAlone {
 		t.Errorf("migration = %+v", m)
@@ -333,7 +333,7 @@ func TestParseMigration(t *testing.T) {
 	if m.Checksum == "" || m.Name != "002_x.sql" {
 		t.Errorf("migration = %+v", m)
 	}
-	_, err = ParseMigration("003_x.sql", []byte("CREATE INDEX CONCURRENTLY i ON t (a);"))
+	_, err = parseMigration("003_x.sql", []byte("CREATE INDEX CONCURRENTLY i ON t (a);"))
 	if err == nil || !strings.Contains(err.Error(), "003_x.sql") || !strings.Contains(err.Error(), "txmode none") {
 		t.Errorf("err = %v", err)
 	}

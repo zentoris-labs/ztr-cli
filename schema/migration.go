@@ -86,22 +86,22 @@ type FileReport struct {
 	Lint []Finding `json:"lint"`
 }
 
-// Migration is a parsed migration file, ready to apply.
-type Migration struct {
+// migration is a parsed migration file, ready to apply.
+type migration struct {
 	Name          string
 	Checksum      string
 	Transactional bool
 	Statements    []Statement
 }
 
-// ParseMigration parses one migration file. It fails when the file would be refused by
+// parseMigration parses one migration file. It fails when the file would be refused by
 // the compile checks (see AnalyzeFile), naming the first refusal.
-func ParseMigration(name string, content []byte) (Migration, error) {
+func parseMigration(name string, content []byte) (migration, error) {
 	rep, stmts := analyzeFile(name, content)
 	if rep.Refused {
-		return Migration{}, fmt.Errorf("schema: %s: refused: %s", cmp.Or(rep.Name, "migration file"), rep.Refusals[0].Message)
+		return migration{}, fmt.Errorf("schema: %s: refused: %s", cmp.Or(rep.Name, "migration file"), rep.Refusals[0].Message)
 	}
-	return Migration{Name: name, Checksum: rep.Checksum, Transactional: rep.Transactional, Statements: stmts}, nil
+	return migration{Name: name, Checksum: rep.Checksum, Transactional: rep.Transactional, Statements: stmts}, nil
 }
 
 // AnalyzeFile runs every per-file check on one migration file: its name, size and

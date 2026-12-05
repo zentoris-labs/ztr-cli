@@ -175,7 +175,7 @@ func stepNames(steps []StepResult) []string {
 	return out
 }
 
-func wantVerdict(t *testing.T, r run, want string) {
+func wantVerdict(t *testing.T, r run, want Verdict) {
 	t.Helper()
 	if r.res.Verdict != want {
 		t.Fatalf("verdict = %q, want %q; errors %+v\nlog:\n%s", r.res.Verdict, want, r.res.Errors, r.log)
@@ -625,7 +625,7 @@ func TestApplyStatementsUseTheExtendedProtocol(t *testing.T) {
 	// A statement text the splitter wrongly glued together: the server must refuse it
 	// and run neither command.
 	glued := Statement{SQL: "CREATE TABLE a (id int); CREATE TABLE b (id int)"}
-	for _, m := range []Migration{
+	for _, m := range []migration{
 		{Name: "001_glued.sql", Transactional: true, Statements: []Statement{glued}},
 		{Name: "002_glued.sql", Transactional: false, Statements: []Statement{glued}},
 		{Name: "003_glued.sql", Transactional: false, Statements: []Statement{{SQL: glued.SQL, RunsAlone: true}}},

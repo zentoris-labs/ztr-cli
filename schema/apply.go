@@ -10,24 +10,28 @@ import (
 // field changes meaning or is removed; adding a field, a verdict or a note rule keeps it.
 const ResultFormat = 1
 
+// Verdict is the outcome of a migration run: one of the Verdict constants. A later
+// version may add a value.
+type Verdict string
+
 // Verdicts of a migration run.
 const (
 	// VerdictApplied: every pending step was applied.
-	VerdictApplied = "applied"
+	VerdictApplied Verdict = "applied"
 	// VerdictUpToDate: nothing was pending (an adoption may still have been recorded).
-	VerdictUpToDate = "up-to-date"
+	VerdictUpToDate Verdict = "up-to-date"
 	// VerdictNeedsApproval: a pending step is not approved; nothing was applied.
-	VerdictNeedsApproval = "needs-approval"
+	VerdictNeedsApproval Verdict = "needs-approval"
 	// VerdictRefused: the input, the files or the database's state do not allow the run
 	// (a checksum drift, a non-empty database with no ledger and nothing to adopt, a
 	// refused file); running it again refuses the same way until that changes. Nothing
 	// was applied, except by a declarative run that applied steps before it refused one:
 	// those stay applied (Result.Steps), and a refused step that runs statement by
 	// statement stays partly applied as the error says.
-	VerdictRefused = "refused"
+	VerdictRefused Verdict = "refused"
 	// VerdictFailed: a statement or the connection failed. Steps finished before the
 	// failure stay applied; a transactional step that failed left nothing.
-	VerdictFailed = "failed"
+	VerdictFailed Verdict = "failed"
 )
 
 // ApprovalRule says which pending steps a run may apply without being named in
@@ -154,7 +158,7 @@ type Result struct {
 	// RunID identifies the run in the ledger.
 	RunID string `json:"runId"`
 	// Verdict is one of the Verdict constants.
-	Verdict string `json:"verdict"`
+	Verdict Verdict `json:"verdict"`
 	// EmptyDatabase is true when the ledger was empty, nothing was adopted and the
 	// database held no objects of its own: every file is replayed, approved or not.
 	EmptyDatabase bool `json:"emptyDatabase"`

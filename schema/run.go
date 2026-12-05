@@ -143,11 +143,11 @@ type runner struct {
 	kind string
 	// afterStep, when set, runs in the transaction that records a step as applied,
 	// after the ledger write and before the COMMIT; an error rolls that transaction back.
-	afterStep func(ctx context.Context, m Migration) error
+	afterStep func(ctx context.Context, m migration) error
 	// afterProgress, when set, runs in each transaction that records how far a txmode
 	// none file got (done statements, 0 when it starts), before the COMMIT; an error rolls
 	// that transaction back.
-	afterProgress func(ctx context.Context, m Migration, done int) error
+	afterProgress func(ctx context.Context, m migration, done int) error
 	// decl is set for a declarative run (ApplyDeclarative).
 	decl *declarative
 	// retries counts lock-timeout retries of the current step.
@@ -492,7 +492,7 @@ func (r *runner) lockQuery(ctx context.Context, sql string, args ...string) ([][
 
 // pendingStep is a file the run has to apply.
 type pendingStep struct {
-	mig         Migration
+	mig         migration
 	destructive bool
 	resumed     bool
 	done        int
@@ -573,7 +573,7 @@ func (r *runner) session(ctx context.Context) {
 			refusals = append(refusals, RunError{File: name, Message: "the file is refused: " + rep.Refusals[0].Message})
 			continue
 		}
-		p := pendingStep{mig: Migration{Name: name, Checksum: rep.Checksum, Transactional: rep.Transactional, Statements: stmts}, destructive: rep.Destructive}
+		p := pendingStep{mig: migration{Name: name, Checksum: rep.Checksum, Transactional: rep.Transactional, Statements: stmts}, destructive: rep.Destructive}
 		if ok {
 			p.resumed, p.done, p.leftover = true, row.done, row.leftover
 			switch {
@@ -926,7 +926,7 @@ func (r *runner) adopt(ctx context.Context) (rows []ledgerRow, adoption *Adoptio
 }
 
 // applyTransactional runs a transactional file and its ledger row in one transaction.
-func (r *runner) applyTransactional(ctx context.Context, m Migration, clearMarker bool) error {
+func (r *runner) applyTransactional(ctx context.Context, m migration, clearMarker bool) error {
 	r.logf("applying %s (%d statements, one transaction)", m.Name, len(m.Statements))
 	return r.retry(ctx, m.Name, false, func() (int, error) {
 		if err := r.exec(ctx, "BEGIN"); err != nil {
@@ -1065,7 +1065,7 @@ func (r *runner) applyStepwise(ctx context.Context, p pendingStep, clearMarker b
 }
 
 // progress calls afterProgress, when set.
-func (r *runner) progress(ctx context.Context, m Migration, done int) error {
+func (r *runner) progress(ctx context.Context, m migration, done int) error {
 	if r.afterProgress == nil {
 		return nil
 	}
@@ -1095,7 +1095,7 @@ func (r *runner) cleanup(ctx context.Context, file string, k int, lo leftover) e
 // is dropped and the statement runs again, within the statement's attempts. After the
 // last failed attempt the run makes one more cleanup pass, and notes an index it could
 // not drop - the next run drops it.
-func (r *runner) runAlone(ctx context.Context, m Migration, k int, lo **leftover) error {
+func (r *runner) runAlone(ctx context.Context, m migration, k int, lo **leftover) error {
 	s := m.Statements[k]
 	_, _, _, only, _ := indexTarget(s)
 	var lastErr error // the statement's error of the attempt before, if it failed
