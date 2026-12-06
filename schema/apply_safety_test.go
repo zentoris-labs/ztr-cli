@@ -107,11 +107,11 @@ func TestApplyNeverReportsServerText(t *testing.T) {
 		"23514":          {"ALTER TABLE s ADD CONSTRAINT ck CHECK (v <> '" + probe + "') NOT VALID; UPDATE s SET id = id;", "23514"},
 		"22001":          {"ALTER TABLE s ALTER COLUMN v TYPE varchar(3);", "22001"},
 		"22P02":          {"ALTER TABLE s ALTER COLUMN v TYPE int USING v::int;", "22P02"},
-		"P0001":          {"DO $ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE EXCEPTION 'bad %', x USING DETAIL = 'd ' || x, HINT = 'h ' || x; END $;", "P0001"},
-		"custom errcode": {"DO $ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE EXCEPTION 'bad %', x USING ERRCODE = '42000'; END $;", "42000"},
-		"custom errcode, row value as the message": {"DO $ BEGIN RAISE EXCEPTION USING ERRCODE = '42P01', MESSAGE = (SELECT v FROM s LIMIT 1); END $;", "42P01"},
-		"notice":                             {"DO $ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE NOTICE 'n %', x; RAISE WARNING 'w %', x USING DETAIL = x; END $;", ""},
-		"notice and warning, then a failure": {"DO $ BEGIN RAISE NOTICE 'n %', (SELECT v FROM s LIMIT 1); RAISE WARNING 'w %', (SELECT v FROM s LIMIT 1); END $;\nINSERT INTO s SELECT * FROM s;", "23505"},
+		"P0001":          {"DO $$ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE EXCEPTION 'bad %', x USING DETAIL = 'd ' || x, HINT = 'h ' || x; END $$;", "P0001"},
+		"custom errcode": {"DO $$ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE EXCEPTION 'bad %', x USING ERRCODE = '42000'; END $$;", "42000"},
+		"custom errcode, row value as the message": {"DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '42P01', MESSAGE = (SELECT v FROM s LIMIT 1); END $$;", "42P01"},
+		"notice":                             {"DO $$ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE NOTICE 'n %', x; RAISE WARNING 'w %', x USING DETAIL = x; END $$;", ""},
+		"notice and warning, then a failure": {"DO $$ BEGIN RAISE NOTICE 'n %', (SELECT v FROM s LIMIT 1); RAISE WARNING 'w %', (SELECT v FROM s LIMIT 1); END $$;\nINSERT INTO s SELECT * FROM s;", "23505"},
 		"regclass":                           {"CREATE TABLE o AS SELECT v::regclass FROM s;", ""},
 		"setting":                            {"CREATE TABLE o AS SELECT current_setting(v) FROM s;", ""},
 		"regrole":                            {"CREATE TABLE o AS SELECT v::regrole FROM s;", ""},
@@ -120,7 +120,7 @@ func TestApplyNeverReportsServerText(t *testing.T) {
 		"regoper":                            {"CREATE TABLE o AS SELECT v::regoper FROM s;", ""},
 		"regconfig":                          {"CREATE TABLE o AS SELECT to_tsvector(v::regconfig, 'x') FROM s;", ""},
 		"nextval":                            {"CREATE TABLE o AS SELECT nextval(v) FROM s;", ""},
-		"execute":                            {"DO $ DECLARE x text; BEGIN SELECT v INTO x FROM s; EXECUTE 'SELECT * FROM ' || x; END $;", ""},
+		"execute":                            {"DO $$ DECLARE x text; BEGIN SELECT v INTO x FROM s; EXECUTE 'SELECT * FROM ' || x; END $$;", ""},
 		"timezone":                           {"CREATE TABLE o AS SELECT now() AT TIME ZONE v FROM s;", ""},
 		"txmode none":                        {noTx + "CREATE UNIQUE INDEX CONCURRENTLY su ON s ((1));", "23505"},
 	}
@@ -153,6 +153,24 @@ func TestApplyNeverReportsServerText(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("notices are severity and SQLSTATE only", func(t *testing.T) {
+		d := newTestDB(t)
+		r := d.apply(ApplyInput{Files: files("001_u.sql", "CREATE TABLE u (v text UNIQUE); INSERT INTO u VALUES ('"+probe+"');",
+			"002_n.sql", "DROP TABLE IF EXISTS not_there;\nDO $$ BEGIN RAISE WARNING 'w %', (SELECT v FROM u); END $$;")})
+		wantVerdict(t, r, VerdictApplied)
+		for _, want := range []string{
+			"notice in 002_n.sql statement 1: SQLSTATE 00000\n",
+			"warning in 002_n.sql statement 2: SQLSTATE 01000\n",
+		} {
+			if !strings.Contains(r.log, want) {
+				t.Fatalf("log lacks %q:\n%s", want, r.log)
+			}
+		}
+		if strings.Contains(r.log, "not_there") || strings.Contains(r.log, probe) {
+			t.Fatalf("the log carries server text:\n%s", r.log)
+		}
+	})
 }
 
 // A first replay interrupted part way keeps bypassing approval until a run ends applied.
@@ -1033,7 +1051,7 @@ func TestApplySubMillisecondConcurrentLockTimeout(t *testing.T) {
 	hold := 5 * time.Second
 	ended := d.holdSnapshot(hold)
 	set := files("001_t.sql", createT, "002_i.sql", noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);")
-	r := d.apply(ApplyInput{Files: set, hooks: &applyHooks{concurrentLockTimeout: 500 * time.Microsecond}})
+	r := d.apply(ApplyInput{Files: set, hooks: withConcurrentLockTimeout(500 * time.Microsecond)})
 	wantVerdict(t, r, VerdictFailed)
 	wantEqual(t, "errors", r.res.Errors, []RunError{{SQLState: "55P03", Condition: "lock_not_available", File: "002_i.sql", Statement: 1,
 		Message: "the statement exceeded its lock timeout of 1ms"}})
@@ -1059,7 +1077,7 @@ END $$`)
 	d.exec(`CREATE TRIGGER record_lock AFTER INSERT OR UPDATE ON zentoris.schema_migrations FOR EACH ROW EXECUTE FUNCTION public.record_lock()`)
 	set := files("001_t.sql", createT,
 		"002_i.sql", noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);\nREINDEX INDEX CONCURRENTLY t_a;\nDROP INDEX CONCURRENTLY IF EXISTS t_a;")
-	r := d.apply(ApplyInput{Files: set, hooks: &applyHooks{concurrentLockTimeout: 30 * time.Second}})
+	r := d.apply(ApplyInput{Files: set, hooks: withConcurrentLockTimeout(30 * time.Second)})
 	wantVerdict(t, r, VerdictApplied)
 	got := d.strings(`SELECT DISTINCT lock_timeout FROM public.ledger_lock WHERE step = '002_i.sql'`)
 	wantEqual(t, "lock_timeout of the ledger writes", got, []string{"200ms"})

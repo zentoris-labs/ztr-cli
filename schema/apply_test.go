@@ -133,6 +133,13 @@ func fastHooks() *applyHooks {
 	return &applyHooks{lockTimeout: 200 * time.Millisecond, backoff: func(int) time.Duration { return 10 * time.Millisecond }}
 }
 
+// withConcurrentLockTimeout is fastHooks with the given concurrent lock timeout.
+func withConcurrentLockTimeout(d time.Duration) *applyHooks {
+	h := fastHooks()
+	h.concurrentLockTimeout = d
+	return h
+}
+
 type run struct {
 	res Result
 	err error
