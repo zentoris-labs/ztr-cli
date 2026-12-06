@@ -122,6 +122,25 @@ func runRootSplit(t *testing.T, args ...string) (stdout, stderr string, err erro
 	return out.String(), errOut.String(), err
 }
 
+// TestBareSchemaShowsHelpOnly: bare zentoris schema shows help and exits 0 without
+// resolving the domain or the profile, so neither a bad ZENTORIS_DOMAIN nor an
+// unreadable state file gets in the way or adds a warning.
+func TestBareSchemaShowsHelpOnly(t *testing.T) {
+	isolate(t)
+	t.Setenv("ZENTORIS_DOMAIN", "https://not-a-domain.example.test")
+	dir := filepath.Join(os.Getenv("HOME"), ".zentoris")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{ not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := runRootSplit(t, "schema")
+	if err != nil || stderr != "" || !strings.Contains(stdout, "Usage:") {
+		t.Errorf("zentoris schema: err %v, stderr %q, stdout %q; want help, exit 0, nothing on stderr", err, stderr, stdout)
+	}
+}
+
 // TestSchemaFlagErrorsNameDefinedFlagsOnly: a flag the schema commands define is named
 // (a missing or bad value), never its value; an unknown long flag is named only when its
 // name has the shape of a flag name, and never with its value; an unknown shorthand is
