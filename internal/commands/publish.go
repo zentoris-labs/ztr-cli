@@ -58,11 +58,8 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			"directory (.tf, .tfvars, .tf.json, .tfvars.json) is read and published as its contents.\n" +
 			"Nothing on disk is published that the directory does not hold - no subdirectory is descended\n" +
 			"into and no symlink followed.\n\n" +
-			"A component's `schema` may likewise give a `dir` instead of `files`: the .sql files in that\n" +
-			"directory are read and published as `files`. That directory may sit above this file, but\n" +
-			"only inside the git work tree holding it (with symlinks resolved); outside a work tree it\n" +
-			"must sit beneath this file. An entry that looks like a migration but cannot be one - a name\n" +
-			"ending in .SQL, a dot-name, a symlink or directory named *.sql, a NUL byte - is refused.\n\n" +
+			"A component's `schema` may likewise give a `dir`: its .sql files are published as `files`.\n" +
+			"That directory may sit above this file, but only inside its git work tree.\n\n" +
 			"Container images are resolved to digests first, because publish itself is network-free and\n" +
 			"only validates that every image is pinned. The ${...} form stays in the image reference and\n" +
 			"the digest is stamped beside it, so both what was written and what it locked to are kept.\n" +
@@ -71,16 +68,10 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			"reports none.\n\n" +
 			"Publish one service per call. Several services are several calls, independent of each\n" +
 			"other, so one failing leaves the rest untouched.\n\n" +
-			"A version with a managed schema is compiled by the platform after it is published. publish\n" +
-			"waits for that compile (at most 10 minutes), prints its report on stderr - refusals, files\n" +
-			"flagged as destructive, lock hazards and warnings, each with the fix the platform suggests -\n" +
-			"and adds the outcome to its JSON result. It exits non-zero when the schema was rejected,\n" +
-			"when the wait ran out, and when the result could not be read; in each case the version is\n" +
-			"already published, so publishing again adds another version rather than retrying this one.\n" +
-			"The JSON result is printed on failure too, so the version id is never lost: a pipeline must\n" +
-			"check the exit status (set -o pipefail when piping it) or that .schema.status is \"ready\".\n" +
-			"A version published as ready whose report cannot be read exits 0 with a warning. Reading\n" +
-			"the compile result needs the main:services:read scope.\n\n" +
+			"A version with a managed schema is compiled by the platform after it is published; publish\n" +
+			"waits for the compile (at most 10 minutes), prints its report on stderr and exits non-zero\n" +
+			"when the schema was rejected, the wait ran out or the result could not be read. Reading the\n" +
+			"result needs the main:services:read scope.\n\n" +
 			"Authenticates with any configured credential source (see `zentoris auth status`).",
 		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
@@ -253,10 +244,10 @@ func (s inlinedSource) label() string {
 	return s.Component
 }
 
-// inlineSources reads every inline tool source and component schema that names a directory and
-// replaces it with the file contents the platform stores. It runs before the image pass and before the dry-run report, because
-// it needs no network and a definition that cannot be assembled locally is not worth resolving
-// images for.
+// inlineSources reads every inline tool source and schema that names a directory and replaces it
+// with the file contents the platform stores. It runs before the image pass and before the dry-run
+// report, because it needs no network and a definition that cannot be assembled locally is not
+// worth resolving images for.
 func inlineSources(definition *catalog.Definition, baseDir string) ([]inlinedSource, error) {
 	dirs, err := definition.InlineDirs()
 	if err != nil {

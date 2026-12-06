@@ -61,22 +61,10 @@ func (d *Definition) SchemaDirs() ([]SchemaDir, error) {
 	return out, nil
 }
 
-// Expand reads the directory's *.sql files and replaces `dir` with the `files` map (name -> content).
-// The path resolves against baseDir, the directory of the definition file.
-//
-// Unlike an inline tool source, a schema directory may climb above the definition file - a
-// definition kept in infra/ names the migrations its service keeps elsewhere in the same repository -
-// but never out of the git work tree holding the definition: the path is resolved with symlinks
-// evaluated and must land inside the nearest ancestor holding `.git` (a directory, or a file in a
-// linked worktree). With no `.git` above the file there is no tree to bound the climb, so the
-// strict rule applies and the directory must lie beneath the definition file.
-//
-// The read is flat, and entries whose names do not end in .sql (in any letter case) are skipped. An
-// entry that looks like a migration but cannot be published as one is an error rather than a skip,
-// because silently dropping one migration from a set is worse than refusing the set: a name ending in
-// .SQL or another case variant, a name starting with a dot (an editor or OS sidecar such as
-// ._0001.sql), a .sql entry that is not a regular file (a symlink, a directory), and a file holding
-// invalid UTF-8 or a NUL byte.
+// Expand reads the directory's *.sql files, flat, and replaces `dir` with the `files` map (name ->
+// content). The path resolves against baseDir, the directory of the definition file, and must stay
+// inside the git work tree holding it (beneath it when there is none). An entry that looks like a
+// migration but cannot be published as one is refused rather than skipped.
 func (s SchemaDir) Expand(baseDir string) ([]InlinedFile, error) {
 	dir, err := resolveSchemaDir(baseDir, s.Dir)
 	if err != nil {

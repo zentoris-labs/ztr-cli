@@ -21,13 +21,12 @@ const (
 	ruleLimits           = "limits"
 
 	// Destructive changes: the file deletes or may rewrite data.
-	ruleDropTable  = "drop-table"
-	ruleDropSchema = "drop-schema"
-	ruleDropColumn = "drop-column"
-	ruleTruncate   = "truncate"
-	ruleDeleteAll  = "delete-without-where"
-	ruleColumnType = "column-type-change"
-	// Added later; the ids above keep their meaning.
+	ruleDropTable     = "drop-table"
+	ruleDropSchema    = "drop-schema"
+	ruleDropColumn    = "drop-column"
+	ruleTruncate      = "truncate"
+	ruleDeleteAll     = "delete-without-where"
+	ruleColumnType    = "column-type-change"
 	ruleDropCascade   = "drop-cascade"
 	ruleDropExtension = "drop-extension"
 	ruleDropOwned     = "drop-owned"

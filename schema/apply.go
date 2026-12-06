@@ -120,20 +120,7 @@ type applyHooks struct {
 	afterCatalogRead func()
 }
 
-// defaultConcurrentLockTimeout is the lock_timeout of a concurrent index statement (see
-// ApplyInput.ConcurrentLockTimeout) when the input sets none. Such a statement waits, as
-// lock waits, for every transaction that writes to its table and for every transaction in
-// the database whose snapshot is older than its build - a long report or a pg_dump
-// backup included, even one that never reads the table. Its lock request blocks no reads
-// or writes while it waits, so it gets far longer than the run's short lock_timeout: ten
-// minutes per wait, long enough to outwait an ordinary long reader (a backup that runs
-// longer still fails the statement). lock_timeout bounds each wait on its own, and one
-// statement may wait several times - for the table's writers, again before it validates
-// the index, and once for each older snapshot in turn - and the cleanup that drops the
-// INVALID index a failed build left waits the same way. So no multiple of this value
-// bounds a statement's total time: each wait makes progress, the set of older
-// transactions is finite, and only the caller's context (its deadline or cancel) bounds
-// the whole run. A wait that runs out fails the statement without another attempt.
+// defaultConcurrentLockTimeout is ApplyInput.ConcurrentLockTimeout when the input sets none.
 const defaultConcurrentLockTimeout = 10 * time.Minute
 
 // Run defaults: a short lock_timeout, a bounded number of attempts and a capped

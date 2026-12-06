@@ -97,8 +97,7 @@ func (w schemaWait) path() string {
 }
 
 // published says what every failure of the wait has to: the version exists, so publishing again
-// adds another one, and where its compile outcome can be read later. The CLI has no command
-// for that yet.
+// adds another one, and where its compile outcome can be read later.
 func (w schemaWait) published() string {
 	return fmt.Sprintf("the version is published: %s; do not publish again - the compile outcome is on the "+
 		"version's page in the console and at GET /api%s", w.versionID, w.path())

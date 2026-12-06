@@ -41,14 +41,8 @@ internal/
   catalog/         parsing a committed service definition: shape and container images
   commands/        cobra command tree (auth, schema, service, version)
   config/          settings resolution (defaults < env < flags)
-schema/            EXPORTED library: PostgreSQL connection (Open); versioned SQL migration
-                   files - splitter, txmode directive, checks and the JSON compile entry
-                   (Compile); applying them with a ledger in the target database (Apply);
-                   the canonical catalog hash of a database's namespaces and its rows
-                   (HashCatalog, ReadCatalog);
-                   applying a declarative schema by hash lineage from stored steps
-                   (ApplyDeclarative)
-                   (the module's only public Go API; pre-1.0 promise in docs/decisions/0005)
+schema/            EXPORTED library: migrations (lint, compile, apply) and declarative apply;
+                   pre-1.0 promise in docs/decisions/0005
 ```
 
 ## Conventions
@@ -77,9 +71,9 @@ schema/            EXPORTED library: PostgreSQL connection (Open); versioned SQL
   test that fails before the fix. Network is faked with an in-process `httptest` server -
   tests never reach a real endpoint. **One exception:** tests that need a database (those of
   the `schema` package and of the `schema` command) run against a real PostgreSQL named by
-  `ZENTORIS_TEST_DATABASE_URL` and SKIP when it is unset (CI sets it to a `postgres` service container); a set but unreachable
-  URL fails the test, and so does an unset one when `CI=true`. That variable is test-only,
-  not a CLI setting.
+  `ZENTORIS_TEST_DATABASE_URL` and SKIP when it is unset (CI sets it to a `postgres` service
+  container); a set but unreachable URL fails the test, and so does an unset one when
+  `CI=true`. That variable is test-only, not a CLI setting.
 
 ## Commit and PR style
 

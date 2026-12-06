@@ -23,75 +23,9 @@ import (
 // step in file-name order, and returns the run's Result. The error is nil unless the
 // verdict is refused or failed; it is then the first of Result.Errors, a RunError.
 //
-// A run holds one connection of db for its whole length, only for a session advisory
-// lock that keeps runs on one database apart. The lock is taken by polling, so a run
-// waiting for another holds no snapshot and no lock the other could wait for; the
-// connection turns off idle_session_timeout and idle_in_transaction_session_timeout and
-// is pinged while the run works, and the run checks that it still holds the lock before
-// every unit of work and right before every COMMIT. The migrations run on sessions the
-// run opens itself with the same connection settings, outside db's pool, so one open
-// connection of db is enough, and db's pool limit does not bound the run's connections:
-// a run uses one pooled connection and one session of its own at a time. A server that
-// refuses a new session for now (53300 too many connections, 57P03 cannot connect now)
-// is asked again with backoff; when it keeps refusing, the run fails and a later run
-// resumes where it stopped. Every session must reach the server that holds the lock (its
-// system identifier and start time match, or its start time, address and port when the
-// system identifier is not readable), or the run is refused or fails. The lock must be held by a direct session: behind a transaction-mode
-// pooler the check refuses the run, but the session lock may stay on the pooled server
-// connection, and later runs then wait until their deadline.
-//
-// The ledger is the table zentoris.schema_migrations (and zentoris.schema_state), created
-// on the first run that applies or adopts anything. Every unit of work - a transactional
-// file, and in a txmode none file each group of statements sharing a transaction and
-// each statement that runs alone - runs on a fresh session, so session state never
-// carries from one unit to the next, interrupted or not. Each unit's first transaction
-// reads its ledger row FOR UPDATE and fails the run if another run changed it. The
-// ledger is created and written as the role the unit's session started as (a role a
-// login role's settings switch to included), never as a role a migration switched to.
-// Every session turns transaction_timeout off (on servers that have it), and every
-// statement runs with a short lock_timeout and statement_timeout 0, set again before
-// each statement (a declarative statement may carry its own, see DeclarativeStatement);
-// the run's context is its only other time limit, and a cancelled context
-// cancels the running statement on the server. A statement that times out waiting for a
-// lock is retried with backoff, and the run fails after a bounded number of attempts.
-// A concurrent index statement - CREATE INDEX CONCURRENTLY, REINDEX ... CONCURRENTLY,
-// DROP INDEX CONCURRENTLY, and the run's own drop of an INVALID index - takes only a
-// SHARE UPDATE EXCLUSIVE lock, which blocks no reads or writes, but waits for every
-// transaction in the database older than its build, a backup included. It runs under the
-// longer in.ConcurrentLockTimeout (ten minutes unless set) instead, per wait: one
-// statement may wait several times, so only ctx bounds its total time. The log reports it
-// while it keeps running, and a wait that runs out fails the statement without another
-// attempt. ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY keeps the short timeout: it
-// takes an ACCESS EXCLUSIVE lock on the partition.
-// Each statement is sent through the extended query protocol, so a statement text
-// holding two commands is refused by the server instead of running both.
-//
-// A transactional file runs in one transaction that also writes its ledger row, so a
-// failure leaves nothing. A txmode none file keeps a "running" ledger row with a
-// statement counter and a digest of the statements run: consecutive statements that
-// may share a transaction run in one, each other statement alone, and a later run
-// resumes after the last statement recorded - also with changed content, as long as the
-// statements already run are unchanged. Before a statement that runs alone, the run
-// records which indexes are INVALID and the index the statement names; after it fails,
-// and before a later attempt, it drops the new INVALID indexes that statement created
-// (DROP INDEX CONCURRENTLY). A CREATE INDEX that leaves its index INVALID, including an
-// IF NOT EXISTS that found an INVALID one, has it dropped and is run again; the file
-// never ends applied with that index INVALID.
-//
-// Before anything is applied: a ledger file whose checksum differs from the set's file
-// refuses the run; a partly applied file missing from the set refuses it; another
-// ledger file missing from the set is noted. With an empty ledger, a database holding no
-// objects of its own starts its initial replay; otherwise Adopt or Baseline records
-// files as applied, and failing both the run is refused. A pending step not approved by
-// in.Approval or in.Approved ends the run as needs-approval, applying nothing - except
-// during the initial replay, which lasts until a run ends applied, and only while the
-// ledger holds a file the replay recorded or the database is still empty.
-//
-// db must use the pgx stdlib driver, as a handle from Open does. The run's own sessions
-// are opened from the connection settings of the connection it takes from db, so only a
-// handle from Open is fully supported: hooks of a handle built another way, such as
-// stdlib.OpenDB with OptionBeforeConnect (for example a password fetched per
-// connection), are not applied to them.
+// db must come from Open, and must reach PostgreSQL through a direct session, not a
+// transaction-mode pooler. The package documentation describes the ledger, the run
+// lock, sessions, timeouts, resume, adoption and approval.
 func Apply(ctx context.Context, db *sql.DB, in ApplyInput) (Result, error) {
 	start := time.Now()
 	r := &runner{in: in, res: Result{
@@ -682,13 +616,9 @@ func (r *runner) approves(name string, destructive bool) bool {
 	return r.in.Approval == ApproveAll || slices.Contains(r.in.Approved, name) || (r.in.Approval == ApproveAdditiveOnly && !destructive)
 }
 
-// unit runs fn in a new session, so every unit starts from the same state whether the
-// run before it was interrupted or not, and closes the session afterwards. The session
-// must reach the server that holds the run's lock. Every session gets the run's
-// lock_timeout and no statement_timeout or transaction_timeout, and records the role it
-// started as, which creates and writes the ledger; a control session (planning, ledger,
-// cleanup) also gets search_path pg_catalog, while a migration's session keeps the
-// database's and role's defaults.
+// unit runs fn in a new session on the server that holds the run's lock, and closes the
+// session afterwards. A control session (planning, ledger, cleanup) gets search_path
+// pg_catalog; a migration's session keeps the database's and role's defaults.
 func (r *runner) unit(ctx context.Context, control bool, fn func() error) error {
 	c, release, err := r.open(ctx)
 	if err != nil {
@@ -774,13 +704,9 @@ func (r *runner) setTimeouts(ctx context.Context, local bool, lockMs, stmtMs int
 		fmt.Sprintf("%dms", lockMs), fmt.Sprintf("%dms", stmtMs), fmt.Sprint(local))
 }
 
-// runStatement runs one migration statement with the timeouts pinned first: the run's,
-// the statement's own where it has them (a declarative statement), and for a concurrent
-// index statement a lock timeout of at least the run's concurrent lock timeout (the larger
-// of that and its own), set for the transaction (inTx) or the session. After a statement
-// that had other limits than the run's, the run's are set again, so they bound only that
-// statement - not the next one, nor the runner's own SQL after it (the ledger write, the
-// catalog hash, the COMMIT).
+// runStatement runs one migration statement with its timeouts set first, for the
+// transaction (inTx) or the session, and sets the run's own again after a statement
+// that had other limits, so they bound only that statement.
 func (r *runner) runStatement(ctx context.Context, file string, k int, s Statement, inTx bool) error {
 	lockMs := cmp.Or(s.lockTimeoutMs, r.lockTimeout.Milliseconds())
 	long := concurrentIndex(s.tokens)
@@ -1109,14 +1035,10 @@ func (r *runner) cleanup(ctx context.Context, file string, k int, lo leftover) e
 	return nil
 }
 
-// runAlone runs statement k of m outside any transaction, in a session of its own.
-// Before each attempt it drops what an earlier attempt or run left and records the
-// INVALID indexes and the statement's cleanup target; after a failure it drops the new
-// INVALID indexes the statement created. A CREATE INDEX that names its index must leave
-// it valid: an INVALID one (left by an interrupted build that IF NOT EXISTS then skipped)
-// is dropped and the statement runs again, within the statement's attempts. After the
-// last failed attempt the run makes one more cleanup pass, and notes an index it could
-// not drop - the next run drops it.
+// runAlone runs statement k of m outside any transaction, in a session of its own. Around
+// each attempt it drops the INVALID indexes an earlier attempt or run left, and a CREATE
+// INDEX that leaves its index INVALID runs again; an index it cannot drop is noted, and
+// the next run drops it.
 func (r *runner) runAlone(ctx context.Context, m migration, k int, lo **leftover) error {
 	s := m.Statements[k]
 	_, _, _, only, _ := indexTarget(s)

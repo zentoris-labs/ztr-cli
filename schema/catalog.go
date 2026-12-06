@@ -17,8 +17,9 @@ import (
 
 // CatalogHashAlgorithm is the version of the canonical catalog hash HashCatalog computes.
 // Any change to what the hash reads or how it encodes it is a new algorithm version, so a
-// stored hash never silently stops matching; adding a category whose rows are absent from
-// every database hashed so far is not such a change (see HashCatalog).
+// stored hash never silently stops matching. A category with no rows adds nothing to the
+// digest, so adding a category whose rows are absent from every database hashed so far is
+// not such a change.
 const CatalogHashAlgorithm = 1
 
 // defaultNamespaces are the namespaces HashCatalog reads when it is given none.
@@ -123,9 +124,7 @@ type TxBeginner interface {
 // values and storage options.
 //
 // The hash is a SHA-256 over the canonical rows of each category, each row's fields
-// length-prefixed, rows sorted byte-wise. A category with no rows contributes nothing,
-// so the covered kinds can grow without moving the hash of a database that holds none of
-// the new kind.
+// length-prefixed, rows sorted byte-wise.
 func HashCatalog(ctx context.Context, db TxBeginner, namespaces []string) (CatalogHash, error) {
 	cat, err := readStableCatalog(ctx, db, namespaces)
 	if err != nil {
@@ -525,8 +524,7 @@ func sortedText(expr string) string {
 
 // catalogQueries are the categories of the hash, each a query over catalogCTEs whose
 // columns are all text, read only from minMajor on. Renaming a category or changing a
-// query's columns is a new CatalogHashAlgorithm; a new category is not, as long as no
-// database already hashed has rows in it.
+// query's columns is a new CatalogHashAlgorithm.
 var catalogQueries = []struct {
 	category string
 	minMajor int

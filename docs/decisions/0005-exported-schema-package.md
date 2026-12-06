@@ -40,17 +40,7 @@ other consumer to copy it, and two copies of migration semantics drift.
    no cgo, so the CLI keeps building as a static binary.
 
    A database is named by a **URL** only (`postgres://` or `postgresql://`); libpq key=value
-   connection strings are not accepted. A URL may carry a password, so errors never quote
-   it. Reserved characters in the password and in a socket path must be percent-encoded:
-   `@` is accepted only as the single separator before the host, because a second `@`, or
-   one in the path, query or fragment, is what an unencoded `/`, `?`, `#` or `@` in a
-   password produces. Such a URL, or one that does not parse, is rejected with a fixed
-   error. A connection the server refuses (a failed password, a database that does not
-   exist) is reported by its SQLSTATE and condition name only, never the server's text,
-   which can echo names and is localized. Any other connection failure (a refused dial, a
-   TLS failure) returns the driver's message as plain text (not a wrapped driver error,
-   except that a cancelled or expired context is wrapped). That message can echo the user,
-   database and query-parameter names and values the caller chose, never the password.
+   connection strings are not accepted. A URL may carry a password, so errors never quote it.
 
 4. **Its tests need a real PostgreSQL - a deliberate exception.** The rest of this repository
    fakes the network with an in-process `httptest` server. Migration behavior (transactions,
@@ -73,30 +63,9 @@ other consumer to copy it, and two copies of migration semantics drift.
 - Running the full test suite locally needs a PostgreSQL to cover `schema`, for example
   `docker run --rm -e POSTGRES_PASSWORD=<any> -p 5432:5432 postgres:17` with
   `ZENTORIS_TEST_DATABASE_URL=postgres://postgres:<any>@localhost:5432/postgres?sslmode=disable`.
-- The package opens a connection, checks migration files, applies them (Apply) and
-  computes the canonical catalog hash of a database's namespaces (HashCatalog), all
-  under the promise above. The hash names an object owner that is the database owner as
-  "database owner", but names the role that default privileges apply to by its name. No
-  declared schema can set default privileges yet; before one can, that role is
-  normalised the same way, so a schema loaded by the database owner keeps hashing alike
-  in every database it owns. Apply holds its advisory lock on one connection of the handle
-  and runs migrations on sessions it opens itself with the same connection settings, so
-  one open connection is enough and the handle's pool limit does not bound a run's
-  connections; hooks of a handle not built by Open (such as a per-connection password
-  hook) do not reach those sessions. It needs a direct session connection: behind a
-  transaction-mode pooler the lock check refuses the run, but the session lock may stay
-  on the pooled server connection, so later runs wait until their deadline. Its
-  integration tests create a throwaway database, and sometimes a role, per test, and one
-  makes a table a member of an installed extension, so the test role must be a superuser
-  (the `postgres` superuser of the container above is one).
-- The package also applies a declarative schema (ApplyDeclarative, with DeclarativeInput,
-  DeclarativeVersion and LineageResult) and reads a namespace set's canonical rows
-  (ReadCatalog, returning a StoredCatalog), under the same promise. Result gains
-  `lineage` and `drift` (DriftResult, DriftChange), and RunError gains `fix`; these fields
-  are omitted when empty, so a result of Apply reads as before and ResultFormat stays 1.
-  For a declarative run, an empty database is one whose owned namespaces hold no object
-  and whose ledger is empty - the scope the catalog hash reads; objects in other
-  namespaces do not stop the create script. The ledger's copy of the recorded schema
-  (zentoris.schema_catalog) is writable by the role the runs use, so what a result shows
-  from it is bounded (categories the hash reads only, a capped count, object name length
-  and total size) rather than trusted.
+- The package opens a connection, checks migration files, applies them (Apply), computes the
+  canonical catalog hash of a database's namespaces (HashCatalog, ReadCatalog) and applies a
+  declarative schema (ApplyDeclarative), all under the promise above.
+- Its integration tests create a throwaway database, and sometimes a role, per test, and one
+  makes a table a member of an installed extension, so the test role must be a superuser (the
+  `postgres` superuser of the container above is one).

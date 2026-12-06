@@ -257,26 +257,22 @@ read is flat and skips files that do not end in `.sql`. An entry that looks like
 cannot be published as one is refused rather than skipped, so no migration is silently left out: a
 name ending in `.SQL` or another letter case, a name starting with a dot (such as `._0001.sql`), a
 `.sql` entry that is not a regular file (a symlink or a directory), and a file that is not valid
-UTF-8 or contains a NUL byte. Unlike an inline source, this directory may sit above
-the definition file, but only inside the git work tree that holds it - the path is checked after
-symlinks are resolved. Outside a git work tree it must sit beneath the definition file. The limits
-are 2000 files, 2 MiB per file and 8 MiB in total.
+UTF-8 or contains a NUL byte. Unlike an inline source, this directory may sit above the definition
+file, but only inside the git work tree that holds it - the path is checked after symlinks are
+resolved. Outside a git work tree it must sit beneath the definition file. The limits are 2000
+files, 2 MiB per file and 8 MiB in total.
 
 The platform compiles a published version's schema, and `service publish` waits for that compile
 (at most 10 minutes). It prints the compile report on stderr - refusals, files flagged as
-destructive, lock hazards and warnings, each with the fix the platform suggests, such as the line to
-add - and adds the outcome (`schema.status`, `schema.report`) to its JSON result. It exits non-zero
-when the schema was rejected, when the wait ran out, and when the result could not be read; the
-version is already published in each case, so publishing again adds a new version rather than
-retrying this one. Read failures that pass (the network, a 5xx, a 429) are retried within the wait,
-and an interrupt (Ctrl-C) stops the wait but still prints the result. Reading the compile result
-needs the `main:services:read` scope; when the publish already reported the schema as ready, a
-report that cannot be read is only a warning and the exit status is 0.
-
-The JSON result is printed on failure too, so the published version's id is never lost - which
-means a pipeline must not take a printed result for success. Check the exit status (with
-`set -o pipefail` when piping the output, e.g. into `jq`) or check that `.schema.status` is
-`"ready"`.
+destructive, lock hazards and warnings, each with the fix the platform suggests - and adds the
+outcome (`schema.status`, `schema.report`) to its JSON result. It exits non-zero when the schema
+was rejected, when the wait ran out, and when the result could not be read; the version is already
+published in each case, so publishing again adds a new version rather than retrying this one. An
+interrupt (Ctrl-C) stops the wait. The JSON result is printed on failure too, so the version id is
+never lost: a pipeline must check the exit status (with `set -o pipefail` when piping the output)
+or that `.schema.status` is `"ready"`. Reading the compile result needs the `main:services:read`
+scope; when the publish already reported the schema as ready, a report that cannot be read is
+only a warning.
 
 ### Checking and applying migrations locally
 
@@ -290,11 +286,7 @@ ZENTORIS_DATABASE_URL='postgres://app:<password>@localhost:5432/app?sslmode=disa
 ```
 
 The example applies to a throwaway database on your own machine, so it turns TLS off with
-`sslmode=disable`. Without `sslmode` a connection uses libpq's default, `prefer`: it tries TLS
-without checking the server's certificate and silently falls back to an unencrypted connection.
-For any database that is not on your machine, add `sslmode=verify-full`, which requires TLS and
-checks that the certificate is valid for the host (add `sslrootcert=<CA file>` when the server's
-certificate is not signed by a CA your system trusts).
+`sslmode=disable`. For any database that is not on your machine, use `sslmode=verify-full`.
 
 `lint` prints the compile report - refusals, destructive changes, lock hazards and other
 warnings per file - and exits non-zero when the set is refused. `apply` applies the pending
@@ -313,32 +305,28 @@ A pending file that deletes or may rewrite data is applied only with `--allow-de
 `DROP OWNED` or any `DROP ... CASCADE` (`ALTER TABLE ... DROP CONSTRAINT ... CASCADE` included),
 a `TRUNCATE`, a `DELETE` or `UPDATE` without `WHERE` (also inside a `WITH`, a
 `CREATE TABLE ... AS`, an `EXPLAIN` or a `PREPARE`), a `MERGE` that updates or deletes, a dropped
-column, a column or composite-attribute type change, and a `DO` block, whose body is not
-checked. Without the flag the run ends
-`needs-approval`, names the file and exits non-zero. The check reads each statement, not the code
-it calls, so some ways to lose data are not flagged: `CALL`, a `SELECT` of a function, an
-`UPDATE` or `DELETE` with a `WHERE` that matches every row, `INSERT ... ON CONFLICT DO UPDATE`,
-`ALTER SEQUENCE ... RESTART` or `setval`, `CREATE RULE` and `ALTER EXTENSION ... UPDATE`. Review
-those yourself. The run is all or nothing: the additive
-files before a destructive one are not applied either. An empty database is the exception and
-gets every file, destructive ones included, without the flag.
+column, a column or composite-attribute type change, and a `DO` block, whose body is not checked.
+Without the flag the run ends `needs-approval`, names the file and exits non-zero. The check reads
+each statement, not the code it calls, so some ways to lose data are not flagged: `CALL`, a
+`SELECT` of a function, an `UPDATE` or `DELETE` with a `WHERE` that matches every row,
+`INSERT ... ON CONFLICT DO UPDATE`, `ALTER SEQUENCE ... RESTART` or `setval`, `CREATE RULE` and
+`ALTER EXTENSION ... UPDATE`. Review those yourself. The run is all or nothing: the additive files
+before a destructive one are not applied either. An empty database is the exception and gets
+every file, destructive ones included, without the flag.
 
 A database that already has a schema but no ledger is refused unless you say which files it
 holds: `--adopt-dbup-table public.app_schemaversions` takes over a DbUp journal, and
 `--baseline <file-name>` (a file name from `--dir`, not a path) records that file and every
 file before it as applied. `apply` needs a direct session to PostgreSQL, not a
 transaction-mode pooler. A database holds one ledger, so it takes one migration directory:
-two sets applied to the same database (or two declarative schemas on different namespaces) share
-the ledger and the run lock and would collide.
+two sets applied to the same database share the ledger and the run lock and would collide.
 
 A concurrent index statement in a `-- zentoris:txmode none` file (`CREATE INDEX CONCURRENTLY`,
 `REINDEX ... CONCURRENTLY`, `DROP INDEX CONCURRENTLY`) blocks no reads or writes, but it waits for
 every older transaction in the database - a long report or a backup too. It may wait up to ten
-minutes for each, where every other statement gives up a lock wait after three seconds and is
-retried; `apply` prints a progress line while it waits, and fails the file when a wait runs out
-(a backup that runs longer than ten minutes fails it). One statement may wait several times - for
-the table's writers, before it validates the index, and once for each older transaction in turn -
-so its total time has no fixed bound; interrupt `apply` to stop it.
+minutes for each lock wait, where every other statement gives up after three seconds and is
+retried; `apply` prints a progress line while it waits, and fails the file when a wait runs out.
+Its total time has no fixed bound; interrupt `apply` to stop it.
 
 ## Building from source
 

@@ -195,11 +195,8 @@ func nonTransactional(toks []token) string {
 }
 
 // concurrentIndex reports a statement that builds, rebuilds or drops an index
-// concurrently: CREATE [UNIQUE] INDEX CONCURRENTLY, REINDEX ... CONCURRENTLY (or with the
-// CONCURRENTLY option) and DROP INDEX CONCURRENTLY. Each takes only a SHARE UPDATE
-// EXCLUSIVE lock on its table, which blocks no reads or writes, and waits for older
-// transactions as lock waits. ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY is not one:
-// its second step takes an ACCESS EXCLUSIVE lock on the partition.
+// concurrently. ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY is not one: it takes an
+// ACCESS EXCLUSIVE lock on the partition.
 func concurrentIndex(toks []token) bool {
 	w := words(toks)
 	switch w.up(0) {
@@ -398,8 +395,6 @@ func stringsIn(toks []token, labels map[string]int) []string {
 	return out
 }
 
-// createdTable returns the table a CREATE TABLE statement creates, or "". CREATE TABLE
-// IF NOT EXISTS returns "": the table may already exist and be in use.
 // createsTempTable reports a CREATE [GLOBAL | LOCAL] TEMP | TEMPORARY TABLE.
 func createsTempTable(toks []token) bool {
 	w := words(toks)
@@ -410,6 +405,8 @@ func createsTempTable(toks []token) bool {
 	return (w.up(i) == "TEMP" || w.up(i) == "TEMPORARY") && w.up(w.skip(i+1, "UNLOGGED")) == "TABLE"
 }
 
+// createdTable returns the table a CREATE TABLE statement creates, or "". CREATE TABLE
+// IF NOT EXISTS returns "": the table may already exist and be in use.
 func createdTable(toks []token) string {
 	w := words(toks)
 	if w.up(0) != "CREATE" {
@@ -613,14 +610,9 @@ func body(w words) int {
 }
 
 // unqualifiedUpdate reports whether an UPDATE command in the statement has no WHERE
-// clause at its own depth: the statement's own UPDATE (also after EXPLAIN or PREPARE ...
-// AS), one in a parenthesized query (a WITH query, COPY (...)), or one at the top level
-// of a query that starts with WITH, the statement or a parenthesized one - after its
-// queries and any SEARCH or CYCLE clause. An UPDATE
-// keyword anywhere else is not a command (FOR [NO KEY] UPDATE, DO UPDATE, ON UPDATE, OR
-// UPDATE, GRANT ... UPDATE, THEN UPDATE of a MERGE, which mergeChanges counts), and a
-// CREATE of a rule, trigger, function, procedure or policy defines an UPDATE without
-// running it.
+// clause at its own depth. An UPDATE keyword that is not a command (FOR UPDATE, DO
+// UPDATE, GRANT ... UPDATE, a MERGE action, ...) does not count, nor does an UPDATE a
+// CREATE of a rule, trigger, function, procedure or policy defines.
 func unqualifiedUpdate(w words) bool {
 	b := body(w)
 	if b < 0 {
@@ -814,11 +806,8 @@ const (
 
 // option reads a boolean option from the parenthesized option list right after a
 // statement's first keyword (VACUUM (FULL), REINDEX (CONCURRENTLY)) the way PostgreSQL
-// does: the bare option, TRUE, ON and the integer 1 are on; FALSE, OFF and the integer 0
-// are off; a 'string' or a "quoted name" holding true, on, false or off (in any case)
-// counts as that word; the last occurrence wins. Any other value, yes and no included, is
-// optInvalid: the server refuses the statement with "requires a Boolean value", so it
-// never runs. Each caller decides that case conservatively for its own question.
+// does; the last occurrence wins. A value the server would reject is optInvalid, which
+// each caller decides conservatively for its own question.
 func option(w words, name string) optionState {
 	if len(w) < 2 || w[1].kind != tokLParen {
 		return optAbsent

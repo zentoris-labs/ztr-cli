@@ -19,11 +19,7 @@ const (
 	MaxCompileInputBytes = 64 << 20
 	// maxReportFindings bounds the findings in one report. Refusals are kept first.
 	maxReportFindings = 1000
-	// MaxReportBytes bounds the size of the report Compile writes, whatever the input:
-	// at most MaxFiles file entries, each name a valid migration name of at most 255
-	// bytes (a refused name is never echoed), and maxReportFindings findings of fixed
-	// text. A caller capping the output can rely on this number; typical reports are a
-	// few KiB.
+	// MaxReportBytes bounds the size of the report Compile writes, whatever the input.
 	MaxReportBytes = 4 << 20
 )
 
@@ -205,20 +201,12 @@ func checkDuplicateKeys(data []byte) error {
 	}
 }
 
-// Compile is the compile entry a subprocess runs: it reads one JSON request from in and
-// writes one JSON Report to out. typ selects the compile; only TypeVersioned exists. The
-// request is a VersionedInput:
-//
-//	{"files": {"<name>.sql": "<content>", ...},
-//	 "parentFileDigests": {"<name>.sql": "sha256:<hex>", ...}}
-//
-// A refused file set is a normal outcome: the report says so (accepted false) and Compile
-// returns nil. Compile returns an error, and writes nothing, only when typ is unknown
-// (ErrUnsupportedType) or the request is unusable (ErrInvalidInput): not JSON, a
-// repeated key, a top-level key other than exactly "files" or "parentFileDigests", a
-// null file content, trailing data, more than MaxCompileInputBytes, no
-// "files" object, a file name over 255 bytes, a parent file name that is not a valid
-// migration name, or a parent digest that is not a checksum. It uses no network and no database.
+// Compile is the compile entry a subprocess runs: it reads one JSON request (a
+// VersionedInput) from in and writes one JSON Report to out; the package documentation
+// shows both. typ selects the compile; only TypeVersioned exists. A refused file set is a
+// normal report. Compile returns ErrUnsupportedType or ErrInvalidInput, and writes
+// nothing, for an unknown typ or an unusable request (malformed, or over
+// MaxCompileInputBytes).
 func Compile(typ string, in io.Reader, out io.Writer) error {
 	if typ != TypeVersioned {
 		return fmt.Errorf("%w %q", ErrUnsupportedType, typ)

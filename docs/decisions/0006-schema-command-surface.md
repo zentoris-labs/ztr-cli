@@ -30,8 +30,9 @@ Each of those is a new flag, and one of them a new environment variable: public 
 
 3. **Adoption mirrors the definition, nothing more.** `--adopt-dbup-table <schema>.<table>` is
    the definition's `adopt` (`{"tool": "dbup", "table": ...}`); `--baseline <file>` is the
-   baseline, a file NAME from `--dir` (a value with a path separator is refused). The two exclude each other. DbUp is the only tool `adopt` supports, so the flag
-   names it instead of taking a tool argument; another tool would get its own flag.
+   baseline, a file NAME from `--dir` (a value with a path separator is refused). The two
+   exclude each other. DbUp is the only tool `adopt` supports, so the flag names it instead
+   of taking a tool argument; another tool would get its own flag.
 
 4. **Destructive files need `--allow-destructive`.** By default `apply` approves only
    additive files: a pending file that deletes or may rewrite data (as the compile report

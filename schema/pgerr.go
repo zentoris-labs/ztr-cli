@@ -12,12 +12,9 @@ import (
 )
 
 // ErrOtherServer is the error of a run one of whose sessions reached another server than
-// the one holding the run's lock, as a connection setting that names several hosts, or a
-// pooler or proxy in front of several servers, can do. It is the only refusal that can
-// clear on a retry; every other refusal is deterministic. It ends the run as refused
-// when it happens while the run plans, and as failed when it happens in a later unit,
-// so match it by errors.Is on the error Apply returns or on an entry of Result.Errors,
-// or by the entry's Code, CodeOtherServer - never by the verdict or the text.
+// the one holding the run's lock. It is the only refusal that can clear on a retry. It
+// may end the run as refused or as failed, so match it by errors.Is on the error Apply
+// returns or on an entry of Result.Errors, or by the entry's Code, CodeOtherServer.
 var ErrOtherServer = errors.New("schema: " + otherServerMessage)
 
 // otherServerMessage is ErrOtherServer's text without the package prefix, as
@@ -49,8 +46,8 @@ type RunError struct {
 	// Message explains an error the runner itself raised (a refusal, a lost lock, a lost
 	// connection). It is never the server's message.
 	Message string `json:"message,omitempty"`
-	// Code is a stable name for an error a caller may act on; empty for any other.
-	// Today the only one is CodeOtherServer.
+	// Code is a stable name for an error a caller may act on, such as CodeOtherServer;
+	// empty for any other.
 	Code string `json:"code,omitempty"`
 	// Fix is a statement that removes the cause of a refusal, when there is one: for a
 	// global default privilege, the ALTER DEFAULT PRIVILEGES to run as its role.
@@ -214,11 +211,7 @@ func (e *sessionRefused) Error() string {
 }
 
 // filterError turns any error met while applying file's statement (1-based; 0 for
-// none) into a RunError. A cancelled run is reported as such, even when the server
-// answered the cancel request with query_canceled. A server error keeps only its SQLSTATE
-// and position. The runner's own errors keep their text. Any other error comes from
-// the driver or the network and is reported without its text, which may embed a server
-// error's.
+// none) into a RunError, keeping no text the server or the driver wrote.
 func filterError(err error, file string, statement int) RunError {
 	re := RunError{File: file, Statement: statement}
 	var pgErr *pgconn.PgError

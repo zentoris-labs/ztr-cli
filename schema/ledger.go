@@ -36,12 +36,12 @@ const (
 // ledgerDDL creates the ledger. A file is recorded once: a transactional file with
 // status applied in the transaction that ran it; a txmode none file first as running
 // with the number of statements done and a digest of their texts, then applied.
-// invalid_indexes_before holds the INVALID indexes that existed before the statement
-// now running alone and cleanup_target the table it builds an index on (and the index
-// name it gives), so that a later attempt, or a later run, can drop the ones it left. schema_state
-// holds one row; initial_replay is true from an empty database's first run until a run
-// ends applied. A change to these tables must keep reading the rows earlier versions
-// wrote.
+// invalid_indexes_before holds the INVALID indexes that existed before the statement now
+// running alone and cleanup_target the table it builds an index on (and the index name
+// it gives), so that a later attempt, or a later run, can drop the ones it left.
+// schema_state holds one row; initial_replay is true from an empty database's first run
+// until a run ends applied. A change to these tables must keep reading the rows earlier
+// versions wrote.
 var ledgerDDL = []string{
 	`CREATE SCHEMA IF NOT EXISTS zentoris`,
 	`CREATE TABLE IF NOT EXISTS zentoris.schema_migrations (
@@ -91,7 +91,6 @@ type ledgerRow struct {
 	done                         int
 	digest                       string
 	leftover                     *leftover // nil when no statement running alone was interrupted
-
 }
 
 // leftover is what a statement running alone may leave behind: the INVALID indexes
@@ -203,8 +202,9 @@ func (r *runner) clearMarker(ctx context.Context) error {
 
 // ledgerWrite runs one ledger statement inside the current transaction, as the role the
 // unit's session started as and with search_path set to pg_catalog, whatever the
-// migration in the same transaction set. It fails unless the statement touched exactly one row and every row
-// the run expects is still in the ledger (a migration must not change it).
+// migration in the same transaction set. It fails unless the statement touched exactly
+// one row and every row the run expects is still in the ledger (a migration must not
+// change it).
 //
 // Deferred constraints are checked first, under the migration's own settings, as they
 // would be at COMMIT; nothing the ledger write does is deferred.

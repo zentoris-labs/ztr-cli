@@ -38,11 +38,7 @@ var ErrInvalidURL = errors.New("schema: invalid connection URL or PG* setting")
 //
 // No returned error quotes the URL: an empty one yields ErrEmptyURL, and one that is
 // rejected as above or does not parse yields ErrInvalidURL. A failed connection yields a
-// *ConnectError: one the server refused (a failed password, a database that does not
-// exist) is reported by its SQLSTATE and condition name only, never the server's text.
-// Any other connection failure (a refused dial, a TLS failure) carries the driver's
-// message, which can echo the user, database and query-parameter names and values the
-// caller chose but never the password. When ctx ended, the error wraps ctx.Err().
+// *ConnectError. When ctx ended, the error wraps ctx.Err().
 func Open(ctx context.Context, url string) (*sql.DB, error) {
 	url = strings.TrimSpace(url)
 	if url == "" {

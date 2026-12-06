@@ -26,23 +26,16 @@ func newSchemaApplyCmd() *cobra.Command {
 			"second run applies nothing. It is the Apply of the exported schema package. It prints the\n" +
 			"run's result as JSON and exits non-zero unless the verdict is \"applied\" or \"up-to-date\".\n" +
 			"Progress lines go to stderr.\n\n" +
-			"A pending file that deletes or may rewrite data (DROP TABLE, DROP SCHEMA, any DROP ...\n" +
-			"CASCADE, TRUNCATE, a DELETE or UPDATE without WHERE, a MERGE that updates or deletes,\n" +
-			"a column type change, a DO block, ...) is applied only with --allow-destructive. The\n" +
-			"check reads each statement, not the code it calls: CALL, a SELECT of a function, an\n" +
-			"UPDATE or DELETE whose WHERE matches every row and a few others are not flagged (see\n" +
-			"the schema package's documentation). The run is all or\n" +
-			"nothing: when a destructive file is not allowed, no file is applied, not even the\n" +
-			"additive files before it. An empty database is the exception: it gets every file,\n" +
-			"destructive ones included, without the flag.\n\n" +
+			"A pending file that deletes or may rewrite data (a DROP, TRUNCATE, a DELETE or UPDATE\n" +
+			"without WHERE, a column type change, a DO block, ...) is applied only with\n" +
+			"--allow-destructive. The run is all or nothing: without the flag no file is applied, not\n" +
+			"even the additive files before a destructive one. An empty database gets every file\n" +
+			"without the flag.\n\n" +
 			"The database is a postgres:// URL from --database-url or " + databaseURLEnv + "; it is\n" +
-			"never printed. Fields the URL leaves out come from the PG* environment variables\n" +
-			"(PGUSER, PGPASSWORD, PGDATABASE, ...), as with any libpq client. Without sslmode the URL\n" +
-			"means sslmode=prefer: TLS without a certificate check, and a silent fallback to an\n" +
-			"unencrypted connection. Use sslmode=verify-full for any database not on this machine;\n" +
-			"sslmode=disable suits only a local throwaway database. A database that already\n" +
-			"has a schema but no ledger is refused unless --adopt-dbup-table or --baseline says which\n" +
-			"files it already holds.",
+			"never printed. Fields the URL leaves out come from the PG* environment variables. Use\n" +
+			"sslmode=verify-full for any database not on this machine. A database that already has a\n" +
+			"schema but no ledger is refused unless --adopt-dbup-table or --baseline says which files\n" +
+			"it already holds.",
 		Args: noArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			// Resolved here, not as the flag's default, so --help never prints the URL. A blank
