@@ -82,7 +82,7 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			"A version published as ready whose report cannot be read exits 0 with a warning. Reading\n" +
 			"the compile result needs the main:services:read scope.\n\n" +
 			"Authenticates with any configured credential source (see `zentoris auth status`).",
-		Args: noArgs,
+		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			if file == "" {
 				return fmt.Errorf("--file is required")
@@ -96,7 +96,7 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			}
 			raw, err := os.ReadFile(file)
 			if err != nil {
-				return pathError("--file", file, err)
+				return err
 			}
 			svc, err := catalog.Parse(raw)
 			if err != nil {
@@ -137,8 +137,7 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			progress := c.ErrOrStderr()
 
 			for _, source := range inlined {
-				fmt.Fprintf(progress, "inlined %s from %s (%d files, %d bytes)\n",
-					source.label(), source.Dir, len(source.Files), source.bytes())
+				fmt.Fprintf(progress, "inlined %s from %s (%d files)\n", source.label(), source.Dir, len(source.Files))
 			}
 			for _, image := range definition.UnpinnedImages() {
 				resolved, err := resolveImage(ctx, d, serviceID, image.Image, vars)
@@ -184,7 +183,7 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			// No schema status: the version declares no schema (or the platform predates schemas),
 			// and there is nothing to wait for.
 			if out.SchemaStatus == "" {
-				return renderSchema(c, result)
+				return render(c, result)
 			}
 			wait := schemaWait{d: d, progress: progress, serviceID: serviceID, versionID: out.ID, postStatus: out.SchemaStatus}
 			compiled, err := wait.wait(ctx)
@@ -252,14 +251,6 @@ func (s inlinedSource) label() string {
 		return "schema of " + s.Component
 	}
 	return s.Component
-}
-
-func (s inlinedSource) bytes() int {
-	n := 0
-	for _, f := range s.Files {
-		n += f.Bytes
-	}
-	return n
 }
 
 // inlineSources reads every inline tool source and component schema that names a directory and

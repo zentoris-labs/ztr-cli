@@ -19,7 +19,7 @@ func newServiceListCmd(d *deps) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List an organization's services",
-		Args:  noArgs,
+		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			if orgID == "" {
 				return fmt.Errorf("--org is required")

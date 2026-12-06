@@ -187,7 +187,7 @@ func TestServicePublishInlinesOpenTofuFilesFromDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(progress, "inlined federation from federation (1 files, 19 bytes)") {
+	if !strings.Contains(progress, "inlined federation from federation (1 files)") {
 		t.Errorf("progress %q does not name what it published", progress)
 	}
 	if !strings.Contains(publishBody, `"files":{"main.tf":"resource \"x\" \"y\" {}"}`) {
@@ -238,7 +238,7 @@ func TestServicePublishExpandsSchemaDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(progress, "inlined schema of db from ../services/leaf/db/migrations (2 files, 58 bytes)") {
+	if !strings.Contains(progress, "inlined schema of db from ../services/leaf/db/migrations (2 files)") {
 		t.Errorf("progress %q does not name what it published", progress)
 	}
 

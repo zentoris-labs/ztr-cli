@@ -75,15 +75,13 @@ func pathError(flag, value string, err error) error {
 	return fmt.Errorf("%s: %s", flag, kind)
 }
 
-// parseKV turns the --var entries, []{"KEY=VALUE"}, into a map, erroring on malformed
-// entries. An error names the entry by position, not by its text, which may be a secret
-// value.
+// parseKV turns []{"KEY=VALUE"} into a map, erroring on malformed entries.
 func parseKV(pairs []string) (map[string]string, error) {
 	out := make(map[string]string, len(pairs))
-	for i, p := range pairs {
+	for _, p := range pairs {
 		k, v, ok := strings.Cut(p, "=")
 		if !ok || k == "" {
-			return nil, fmt.Errorf("invalid --var (entry %d): expected KEY=VALUE", i+1)
+			return nil, fmt.Errorf("invalid --set %q: expected KEY=VALUE", p)
 		}
 		out[k] = v
 	}

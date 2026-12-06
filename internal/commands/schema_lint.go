@@ -41,7 +41,6 @@ func newSchemaLintCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.SetFlagErrorFunc(flagError)
 	cmd.Flags().StringVar(&dir, "dir", "", "directory holding the *.sql migration files (required)")
 	return cmd
 }

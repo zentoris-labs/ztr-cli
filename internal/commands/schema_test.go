@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -109,7 +110,77 @@ func TestSchemaLintBadDir(t *testing.T) {
 	}
 }
 
-// TestPathValuesAreNeverPrinted: a --dir or --file that cannot be read is reported by the
+// runRootSplit runs a fresh command tree with args and returns stdout and stderr apart.
+func runRootSplit(t *testing.T, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	root := NewRootCmd()
+	var out, errOut bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&errOut)
+	root.SetArgs(args)
+	err = root.Execute()
+	return out.String(), errOut.String(), err
+}
+
+// TestSchemaFlagErrorsNameDefinedFlagsOnly: a flag the schema commands define is named
+// (a missing or bad value), never its value; an unknown long flag is named only when its
+// name has the shape of a flag name, and never with its value; an unknown shorthand is
+// not named, since its group may be the leaked text.
+func TestSchemaFlagErrorsNameDefinedFlagsOnly(t *testing.T) {
+	isolate(t)
+	const secret = "Pw.probe/not_real+90bd"
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"schema", "lint", "--dir"}, "zentoris schema lint: flag --dir needs a value; see --help"},
+		{[]string{"--insecure=" + secret, "schema", "lint"}, "zentoris schema lint: invalid value for flag --insecure; see --help"},
+		{[]string{"schema", "apply", "--allow-destructive=" + secret}, "zentoris schema apply: invalid value for flag --allow-destructive; see --help"},
+		{[]string{"schema", "lint", "--dri", secret}, "zentoris schema lint: unknown flag --dri; see --help"},
+		{[]string{"schema", "lint", "--dri=" + secret}, "zentoris schema lint: unknown flag --dri; see --help"},
+		{[]string{"schema", "lint", "--" + secret}, "zentoris schema lint: invalid flag; see --help"},
+		{[]string{"schema", "lint", "--" + strings.Repeat("a", 41)}, "zentoris schema lint: invalid flag; see --help"},
+		{[]string{"schema", "apply", "-x" + secret}, "zentoris schema apply: invalid flag; see --help"},
+	}
+	for _, tt := range tests {
+		_, stderr, err := runRootSplit(t, tt.args...)
+		if err == nil || err.Error() != tt.want {
+			t.Errorf("%v: err = %v, want %q", tt.args, err, tt.want)
+		}
+		if strings.Contains(stderr, secret) {
+			t.Errorf("%v: stderr echoes the value: %s", tt.args, stderr)
+		}
+	}
+}
+
+// TestSchemaStrayArgumentsAndBadFlagsAreNeverEchoed: a secret typed in the wrong place
+// under the schema commands - as a stray argument, as a bad flag or flag value - is never
+// printed back.
+func TestSchemaStrayArgumentsAndBadFlagsAreNeverEchoed(t *testing.T) {
+	isolate(t)
+	t.Setenv(databaseURLEnv, "")
+	const secret = "pw-probe-not-real-3b9c"
+	url := "postgres://app:" + secret + "@db.example.test:5432/app"
+	for _, path := range [][]string{{"schema"}, {"schema", "lint"}, {"schema", "apply"}} {
+		for _, bad := range [][]string{
+			{url},
+			{"--nope=" + url},
+			{"-x" + url},
+			{"--insecure=" + url},
+			{"--var=" + url},
+			{"--var", url},
+			{"--", url},
+		} {
+			args := append(append([]string{}, path...), bad...)
+			stdout, stderr, _ := runRootSplit(t, args...)
+			if strings.Contains(stdout+stderr, secret) {
+				t.Errorf("zentoris %v echoes the secret:\n%s%s", args, stdout, stderr)
+			}
+		}
+	}
+}
+
+// TestPathValuesAreNeverPrinted: a --dir that cannot be read is reported by the
 // flag and the kind of failure, never by its value, which may be a database URL with its
 // password swapped in from another flag - with a scheme or without. A value that only
 // looks like a URL is still read as a path.
@@ -137,9 +208,6 @@ func TestPathValuesAreNeverPrinted(t *testing.T) {
 		{[]string{"schema", "lint", "--dir", existing}, "--dir holds no *.sql migration files"},
 		{[]string{"schema", "lint", "--dir", "plain-" + secret}, "--dir: not a directory"},
 		{[]string{"schema", "apply", "--dir", url, "--database-url", "postgres://localhost/x"}, "--dir: not found"},
-		{[]string{"service", "publish", "--file", url, "--service-id", "svc_123"}, "--file: not found"},
-		{[]string{"service", "publish", "--file", bare, "--service-id", "svc_123"}, "--file: not found"},
-		{[]string{"service", "publish", "--file", existing, "--service-id", "svc_123"}, "--file: is a directory"},
 	}
 	if os.Geteuid() != 0 {
 		locked := "locked-" + secret

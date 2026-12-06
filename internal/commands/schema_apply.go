@@ -110,7 +110,6 @@ func newSchemaApplyCmd() *cobra.Command {
 			}
 		},
 	}
-	cmd.SetFlagErrorFunc(flagError)
 	f := cmd.Flags()
 	f.StringVar(&dir, "dir", "", "directory holding the *.sql migration files (required)")
 	f.StringVar(&databaseURL, "database-url", "", "postgres:// URL of the target database (env "+databaseURLEnv+")")

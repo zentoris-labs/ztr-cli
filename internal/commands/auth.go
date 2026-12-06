@@ -33,7 +33,7 @@ func newAuthLoginCmd(d *deps) *cobra.Command {
 			"Default: a browser loopback-PKCE flow. On an SSH session or a headless host (no\n" +
 			"local browser), zentoris automatically switches to the RFC 8628 device flow - print a\n" +
 			"code, approve it in any browser. Pass --use-device-code to force the device flow.",
-		Args: noArgs,
+		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			if device || auth.IsHeadless() {
 				return auth.RunDeviceLogin(c.Context(), d.cfg, activate)
@@ -50,7 +50,7 @@ func newAuthLogoutCmd(d *deps) *cobra.Command {
 	return &cobra.Command{
 		Use:   "logout",
 		Short: "Remove stored credentials for the current profile",
-		Args:  noArgs,
+		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			if err := auth.NewStore().Clear(d.cfg.Profile); err != nil {
 				return err
@@ -68,7 +68,7 @@ func newAuthListCmd(d *deps) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "List the profiles you have logged in",
-		Args:  noArgs,
+		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			infos, err := auth.ListProfiles()
 			if err != nil {
@@ -118,7 +118,7 @@ func newAuthStatusCmd(d *deps) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show which credential source zentoris would use",
-		Args:  noArgs,
+		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			fmt.Fprintf(c.OutOrStdout(), "Active profile: %s\n", d.cfg.Profile)
 			tok, src, err := d.resolver.Token(c.Context())
@@ -145,7 +145,7 @@ func newAuthPrintTokenCmd(d *deps) *cobra.Command {
 	return &cobra.Command{
 		Use:   "print-access-token",
 		Short: "Print the resolved bearer token (for scripting)",
-		Args:  noArgs,
+		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			tok, _, err := d.resolver.Token(c.Context())
 			if err != nil {
