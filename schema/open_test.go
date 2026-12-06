@@ -244,6 +244,25 @@ func TestConnectError(t *testing.T) {
 	}
 }
 
+// TestConnectErrorBuiltByACaller: a ConnectError that Open did not build renders from
+// its fields, never as an empty string.
+func TestConnectErrorBuiltByACaller(t *testing.T) {
+	tests := []struct {
+		err  ConnectError
+		want string
+	}{
+		{ConnectError{}, "schema: connect to database: the connection failed"},
+		{ConnectError{Err: context.Canceled}, "schema: connect to database: the connection failed: context canceled"},
+		{ConnectError{SQLState: "28P01", Condition: "invalid_password"},
+			"schema: connect to database: the server refused the connection: SQLSTATE 28P01 (invalid_password)"},
+	}
+	for _, tt := range tests {
+		if got := tt.err.Error(); got != tt.want {
+			t.Errorf("%+v: error = %q, want %q", tt.err, got, tt.want)
+		}
+	}
+}
+
 // TestOpenServerRefusalCarriesNoServerText: a connection the server refuses is reported
 // by SQLSTATE and condition name; the server's text, which names the user or database,
 // never reaches the error.
