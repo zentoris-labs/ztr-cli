@@ -42,6 +42,9 @@ func TestCompileGolden(t *testing.T) {
 			if !bytes.Equal(out.Bytes(), want) {
 				t.Errorf("report differs from %s (run go test ./schema -run TestCompileGolden -update):\n%s", golden, out.String())
 			}
+			if bytes.Contains(out.Bytes(), []byte(": null")) {
+				t.Errorf("report holds a null:\n%s", out.String())
+			}
 			var rep Report
 			if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
 				t.Fatalf("report is not JSON: %v", err)
@@ -66,15 +69,10 @@ func TestCompileAcceptsEmptySetAndHidesRefusedNames(t *testing.T) {
 	if strings.Contains(string(b), "bad name") || rep.Accepted || !rep.Files[0].Refused || len(rep.Refusals) != 0 {
 		t.Errorf("report = %s", b)
 	}
-}
-
-func TestCompileReportHasNoNullLists(t *testing.T) {
-	var out bytes.Buffer
-	if err := Compile(TypeVersioned, strings.NewReader(`{"files":{"001.sql":"SELECT 1;"}}`), &out); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(out.String(), "null") {
-		t.Errorf("report holds a null:\n%s", out.String())
+	// A refused statement rejects the set the same way.
+	rep = CompileVersioned(VersionedInput{Files: map[string]string{"001.sql": "VACUUM;"}})
+	if rep.Accepted || len(rep.Refusals) != 0 || !rep.Files[0].Refused {
+		t.Errorf("report = %+v", rep)
 	}
 }
 
@@ -151,13 +149,6 @@ func TestCompileVersioned(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestCompileVersionedRefusedFileRejectsSet(t *testing.T) {
-	rep := CompileVersioned(VersionedInput{Files: map[string]string{"001.sql": "VACUUM;"}})
-	if rep.Accepted || len(rep.Refusals) != 0 || !rep.Files[0].Refused {
-		t.Errorf("report = %+v", rep)
 	}
 }
 
@@ -301,5 +292,4 @@ func TestCompileReportSizeBound(t *testing.T) {
 	if out.Len() > MaxReportBytes {
 		t.Errorf("report is %d bytes, over MaxReportBytes %d", out.Len(), MaxReportBytes)
 	}
-	t.Logf("worst-case report: %d bytes", out.Len())
 }

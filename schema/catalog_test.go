@@ -490,11 +490,10 @@ func TestHashCatalogCoverage(t *testing.T) {
 	}
 	for _, c := range changes {
 		t.Run("changes/"+c.name, func(t *testing.T) {
-			cat, got := e.hashAfter(t, super, c.sql, c.asSuper)
+			_, got := e.hashAfter(t, super, c.sql, c.asSuper)
 			if got == base {
 				t.Fatalf("the hash did not change after: %s", c.sql)
 			}
-			t.Logf("%s", diffCatalogs(baseCat, cat))
 		})
 	}
 
@@ -693,7 +692,6 @@ func TestHashCatalogClientEncoding(t *testing.T) {
 	if err := latin.QueryRowContext(context.Background(), "SHOW client_encoding").Scan(&enc); err != nil {
 		t.Fatalf("show client_encoding: %v", err)
 	}
-	t.Logf("the application role's session starts with client_encoding %s", enc)
 	if got := mustHash(t, latin, nil); got != want {
 		t.Fatalf("client_encoding %s changed the hash: %s != %s", enc, got.Digest, want.Digest)
 	}
@@ -740,13 +738,12 @@ func TestHashCatalogConcurrentDDL(t *testing.T) {
 
 	// One read alone is torn: its columns say body, its index already says txt.
 	renameDuring("ALTER TABLE note RENAME COLUMN body TO txt")
-	torn, tornHash := readTestCatalog(t, owned, corpusNamespaces)
+	_, tornHash := readTestCatalog(t, owned, corpusNamespaces)
 	catalogReadHook = nil
 	after := mustHash(t, owned, corpusNamespaces)
 	if tornHash == after || tornHash == before {
 		t.Fatalf("the overlapping read was not torn; the test no longer reproduces the race")
 	}
-	t.Logf("a single overlapping read:\n%s", diffCatalogs(torn, func() *catalog { c, _ := readTestCatalog(t, owned, corpusNamespaces); return c }()))
 
 	// HashCatalog under the same race returns the hash of the state after it.
 	renameDuring("ALTER TABLE note RENAME COLUMN txt TO body")

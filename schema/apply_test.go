@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	neturl "net/url"
@@ -313,19 +312,6 @@ func TestApplyRetriesLockTimeout(t *testing.T) {
 	}
 }
 
-func TestApplyRestoresLockTimeoutAfterAMigrationChangesIt(t *testing.T) {
-	d := newTestDB(t)
-	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
-	d.holdLock("t")
-	hooks := fastHooks()
-	hooks.maxAttempts = 2
-	r := d.apply(ApplyInput{Files: files("001_t.sql", createT,
-		"002_off.sql", "SET lock_timeout = 0;",
-		"003_col.sql", "ALTER TABLE t ADD COLUMN c int;"), hooks: hooks})
-	wantVerdict(t, r, VerdictFailed)
-	wantEqual(t, "error", [2]string{r.res.Errors[0].SQLState, r.res.Errors[0].File}, [2]string{"55P03", "003_col.sql"})
-}
-
 func TestApplyFailsAfterBoundedLockRetries(t *testing.T) {
 	d := newTestDB(t)
 	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
@@ -505,56 +491,6 @@ func TestApplyNeedsApproval(t *testing.T) {
 	r = d.apply(ApplyInput{Files: set, Approval: ApproveAdditiveOnly, Approved: []string{"002_drop.sql"}})
 	wantVerdict(t, r, VerdictApplied)
 	wantEqual(t, "steps", stepNames(r.res.Steps), []string{"002_drop.sql", "003_u.sql"})
-}
-
-func TestApplyNeverReportsRowValues(t *testing.T) {
-	const probe = "PROBE-ROW-VALUE-7f3a"
-	d := newTestDB(t)
-	wantVerdict(t, d.apply(ApplyInput{Files: files("001_u.sql", "CREATE TABLE u (v text UNIQUE);")}), VerdictApplied)
-	d.exec(`INSERT INTO u VALUES ($1)`, probe)
-	tests := []struct {
-		name, sql, state string
-	}{
-		{"unique violation", "INSERT INTO u VALUES ('" + probe + "');", "23505"},
-		{"bad cast of a row value", "SELECT v::int FROM u;", "22P02"},
-		{"RAISE EXCEPTION", "DO $$ BEGIN RAISE EXCEPTION 'row %', (SELECT v FROM u); END $$;", "P0001"},
-		{"RAISE with another SQLSTATE", "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '42P01', MESSAGE = (SELECT v FROM u); END $$;", "42P01"},
-		{"NOTICE and WARNING, then a unique violation", "DO $$ BEGIN RAISE NOTICE 'n %', (SELECT v FROM u); RAISE WARNING 'w %', (SELECT v FROM u); END $$;\nINSERT INTO u SELECT v FROM u;", "23505"},
-		{"txmode none", noTx + "INSERT INTO u SELECT v FROM u;", "23505"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := d.apply(ApplyInput{Files: files("001_u.sql", "CREATE TABLE u (v text UNIQUE);", "002_x.sql", tt.sql)})
-			wantVerdict(t, r, VerdictFailed)
-			doc, _ := json.Marshal(r.res)
-			for what, text := range map[string]string{"result": string(doc), "log": r.log, "error": r.err.Error()} {
-				if strings.Contains(text, probe) {
-					t.Fatalf("the %s carries a row value:\n%s", what, text)
-				}
-			}
-			if e := r.res.Errors[0]; e.SQLState != tt.state || e.File != "002_x.sql" || e.Statement == 0 || e.Message != "" {
-				t.Fatalf("error = %+v, want SQLSTATE %s, the file and statement, no message", e, tt.state)
-			}
-		})
-	}
-
-	t.Run("notices are severity and SQLSTATE only", func(t *testing.T) {
-		d := newTestDB(t)
-		r := d.apply(ApplyInput{Files: files("001_u.sql", "CREATE TABLE u (v text UNIQUE);",
-			"002_n.sql", "DROP TABLE IF EXISTS not_there;\nDO $$ BEGIN RAISE WARNING 'w %', (SELECT v FROM u); END $$;")})
-		wantVerdict(t, r, VerdictApplied)
-		for _, want := range []string{
-			"notice in 002_n.sql statement 1: SQLSTATE 00000\n",
-			"warning in 002_n.sql statement 2: SQLSTATE 01000\n",
-		} {
-			if !strings.Contains(r.log, want) {
-				t.Fatalf("log lacks %q:\n%s", want, r.log)
-			}
-		}
-		if strings.Contains(r.log, "not_there") {
-			t.Fatalf("the log carries server text:\n%s", r.log)
-		}
-	})
 }
 
 func TestApplyDropsInvalidIndexLeftByFailure(t *testing.T) {

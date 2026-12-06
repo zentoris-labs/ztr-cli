@@ -100,34 +100,37 @@ func TestApplySessionStateDoesNotLeakAcrossFiles(t *testing.T) {
 // SQLSTATE class.
 func TestApplyNeverReportsServerText(t *testing.T) {
 	const probe = "rowprobevalue"
-	cases := map[string]string{
-		"23505":          "INSERT INTO s VALUES (1, '" + probe + "');",
-		"23503":          "CREATE TABLE c (v text REFERENCES s2(v)); INSERT INTO c SELECT v FROM s;",
-		"23514":          "ALTER TABLE s ADD CONSTRAINT ck CHECK (v <> '" + probe + "') NOT VALID; UPDATE s SET id = id;",
-		"22001":          "ALTER TABLE s ALTER COLUMN v TYPE varchar(3);",
-		"22P02":          "ALTER TABLE s ALTER COLUMN v TYPE int USING v::int;",
-		"P0001":          "DO $$ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE EXCEPTION 'bad %', x USING DETAIL = 'd ' || x, HINT = 'h ' || x; END $$;",
-		"custom errcode": "DO $$ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE EXCEPTION 'bad %', x USING ERRCODE = '42000'; END $$;",
-		"notice":         "DO $$ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE NOTICE 'n %', x; RAISE WARNING 'w %', x USING DETAIL = x; END $$;",
-		"regclass":       "CREATE TABLE o AS SELECT v::regclass FROM s;",
-		"setting":        "CREATE TABLE o AS SELECT current_setting(v) FROM s;",
-		"regrole":        "CREATE TABLE o AS SELECT v::regrole FROM s;",
-		"regtype":        "CREATE TABLE o AS SELECT v::regtype FROM s;",
-		"regoperator":    "CREATE TABLE o AS SELECT (v || '(int, int)')::regoperator FROM s;",
-		"regoper":        "CREATE TABLE o AS SELECT v::regoper FROM s;",
-		"regconfig":      "CREATE TABLE o AS SELECT to_tsvector(v::regconfig, 'x') FROM s;",
-		"nextval":        "CREATE TABLE o AS SELECT nextval(v) FROM s;",
-		"execute":        "DO $$ DECLARE x text; BEGIN SELECT v INTO x FROM s; EXECUTE 'SELECT * FROM ' || x; END $$;",
-		"timezone":       "CREATE TABLE o AS SELECT now() AT TIME ZONE v FROM s;",
-		"txmode none":    noTx + "CREATE UNIQUE INDEX CONCURRENTLY su ON s ((1));",
+	// state is the SQLSTATE the failure must report; "" accepts any.
+	cases := map[string]struct{ sql, state string }{
+		"23505":          {"INSERT INTO s VALUES (1, '" + probe + "');", "23505"},
+		"23503":          {"CREATE TABLE c (v text REFERENCES s2(v)); INSERT INTO c SELECT v FROM s;", "23503"},
+		"23514":          {"ALTER TABLE s ADD CONSTRAINT ck CHECK (v <> '" + probe + "') NOT VALID; UPDATE s SET id = id;", "23514"},
+		"22001":          {"ALTER TABLE s ALTER COLUMN v TYPE varchar(3);", "22001"},
+		"22P02":          {"ALTER TABLE s ALTER COLUMN v TYPE int USING v::int;", "22P02"},
+		"P0001":          {"DO $ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE EXCEPTION 'bad %', x USING DETAIL = 'd ' || x, HINT = 'h ' || x; END $;", "P0001"},
+		"custom errcode": {"DO $ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE EXCEPTION 'bad %', x USING ERRCODE = '42000'; END $;", "42000"},
+		"custom errcode, row value as the message": {"DO $ BEGIN RAISE EXCEPTION USING ERRCODE = '42P01', MESSAGE = (SELECT v FROM s LIMIT 1); END $;", "42P01"},
+		"notice":                             {"DO $ DECLARE x text; BEGIN SELECT v INTO x FROM s; RAISE NOTICE 'n %', x; RAISE WARNING 'w %', x USING DETAIL = x; END $;", ""},
+		"notice and warning, then a failure": {"DO $ BEGIN RAISE NOTICE 'n %', (SELECT v FROM s LIMIT 1); RAISE WARNING 'w %', (SELECT v FROM s LIMIT 1); END $;\nINSERT INTO s SELECT * FROM s;", "23505"},
+		"regclass":                           {"CREATE TABLE o AS SELECT v::regclass FROM s;", ""},
+		"setting":                            {"CREATE TABLE o AS SELECT current_setting(v) FROM s;", ""},
+		"regrole":                            {"CREATE TABLE o AS SELECT v::regrole FROM s;", ""},
+		"regtype":                            {"CREATE TABLE o AS SELECT v::regtype FROM s;", ""},
+		"regoperator":                        {"CREATE TABLE o AS SELECT (v || '(int, int)')::regoperator FROM s;", ""},
+		"regoper":                            {"CREATE TABLE o AS SELECT v::regoper FROM s;", ""},
+		"regconfig":                          {"CREATE TABLE o AS SELECT to_tsvector(v::regconfig, 'x') FROM s;", ""},
+		"nextval":                            {"CREATE TABLE o AS SELECT nextval(v) FROM s;", ""},
+		"execute":                            {"DO $ DECLARE x text; BEGIN SELECT v INTO x FROM s; EXECUTE 'SELECT * FROM ' || x; END $;", ""},
+		"timezone":                           {"CREATE TABLE o AS SELECT now() AT TIME ZONE v FROM s;", ""},
+		"txmode none":                        {noTx + "CREATE UNIQUE INDEX CONCURRENTLY su ON s ((1));", "23505"},
 	}
-	for name, sql := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			d := newTestDB(t)
 			d.exec(`CREATE TABLE s (id int PRIMARY KEY, v text)`)
 			d.exec(`INSERT INTO s VALUES (1, '` + probe + `'), (2, '` + probe + `x')`)
 			d.exec(`CREATE TABLE s2 (v text PRIMARY KEY)`)
-			r := d.apply(ApplyInput{Files: files("001_base.sql", "SELECT 1;", "002_x.sql", sql), Baseline: "001_base.sql"})
+			r := d.apply(ApplyInput{Files: files("001_base.sql", "SELECT 1;", "002_x.sql", tc.sql), Baseline: "001_base.sql"})
 			doc, _ := json.Marshal(r.res)
 			errText := ""
 			if r.err != nil {
@@ -138,8 +141,15 @@ func TestApplyNeverReportsServerText(t *testing.T) {
 					t.Fatalf("the %s carries a row value:\n%s", what, text)
 				}
 			}
-			if name != "notice" && (r.res.Verdict != VerdictFailed || r.res.Errors[0].SQLState == "") {
-				t.Fatalf("verdict %q, errors %+v; want a failure with a SQLSTATE", r.res.Verdict, r.res.Errors)
+			if name == "notice" {
+				return
+			}
+			if r.res.Verdict != VerdictFailed || len(r.res.Errors) == 0 {
+				t.Fatalf("verdict %q, errors %+v; want a failure", r.res.Verdict, r.res.Errors)
+			}
+			// The error names the file, the statement and the SQLSTATE, and carries no message.
+			if e := r.res.Errors[0]; e.SQLState == "" || (tc.state != "" && e.SQLState != tc.state) || e.File != "002_x.sql" || e.Statement == 0 || e.Message != "" {
+				t.Fatalf("error = %+v, want SQLSTATE %q, the file and statement, no message", e, tc.state)
 			}
 		})
 	}
@@ -195,8 +205,16 @@ func TestApplyRefusesRemovingAPartlyAppliedFile(t *testing.T) {
 	}
 }
 
-// A file cannot disable the run's lock_timeout, in a transaction or outside one.
+// A file cannot disable the run's lock_timeout, in a transaction or outside one, nor for
+// the files after it.
 func TestApplyLockTimeoutCannotBeDisabled(t *testing.T) {
+	const alter = "ALTER TABLE t ADD COLUMN c int;"
+	type tc struct {
+		name  string
+		files map[string][]byte
+		want  RunError
+	}
+	var cases []tc
 	for _, off := range []string{
 		"SET lock_timeout = 0;",
 		"SET LOCAL lock_timeout = 0;",
@@ -204,7 +222,13 @@ func TestApplyLockTimeoutCannotBeDisabled(t *testing.T) {
 		"SELECT set_config('lock_timeout', '0', false);",
 		noTx + "SELECT set_config('lock_timeout', '0', true);",
 	} {
-		t.Run(off, func(t *testing.T) {
+		cases = append(cases, tc{off, files("001_t.sql", createT, "002_off.sql", off+"\n"+alter),
+			RunError{SQLState: "55P03", Condition: "lock_not_available", File: "002_off.sql", Statement: 2}})
+	}
+	cases = append(cases, tc{"a later file", files("001_t.sql", createT, "002_off.sql", "SET lock_timeout = 0;", "003_col.sql", alter),
+		RunError{SQLState: "55P03", Condition: "lock_not_available", File: "003_col.sql", Statement: 1}})
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
 			d := newTestDB(t)
 			wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
 			release := d.holdLock("t")
@@ -212,9 +236,9 @@ func TestApplyLockTimeoutCannotBeDisabled(t *testing.T) {
 			go func() { time.Sleep(10 * time.Second); release() }()
 			hooks := fastHooks()
 			hooks.maxAttempts = 2
-			r := d.apply(ApplyInput{Files: files("001_t.sql", createT, "002_off.sql", off+"\nALTER TABLE t ADD COLUMN c int;"), hooks: hooks})
+			r := d.apply(ApplyInput{Files: c.files, hooks: hooks})
 			wantVerdict(t, r, VerdictFailed)
-			wantEqual(t, "error", r.res.Errors[0], RunError{SQLState: "55P03", Condition: "lock_not_available", File: "002_off.sql", Statement: 2})
+			wantEqual(t, "error", r.res.Errors[0], c.want)
 		})
 	}
 }
