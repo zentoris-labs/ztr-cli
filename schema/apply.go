@@ -106,8 +106,6 @@ type applyHooks struct {
 	// onLockTimeout runs after a statement or a catalog read hit lock_timeout, before
 	// the backoff; a catalog read passes its name as file.
 	onLockTimeout func(file string, attempt int)
-	// lockPoll is the pause between attempts to take the advisory lock.
-	lockPoll time.Duration
 	// keepAliveEvery is the interval of the lock connection's keep-alive query, and
 	// onKeepAlive runs after each one.
 	keepAliveEvery time.Duration

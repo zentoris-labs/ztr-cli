@@ -3,9 +3,7 @@ package schema
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -157,9 +155,7 @@ func ledgerRef(kind, name string) string {
 	return ref
 }
 
-var (
-	refPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
-)
+var refPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 // declarative is the parsed input of a declarative run.
 type declarative struct {
@@ -258,23 +254,9 @@ func ApplyDeclarative(ctx context.Context, db *sql.DB, in DeclarativeInput) (Res
 // validateDeclarative checks the input before connecting.
 func (r *runner) validateDeclarative() bool {
 	d, in := r.decl, &r.decl.in
-	if r.in.RunID == "" {
-		b := make([]byte, 16)
-		_, _ = rand.Read(b)
-		r.in.RunID = hex.EncodeToString(b)
-	} else if !runIDPattern.MatchString(r.in.RunID) {
-		r.refuse(RunError{Message: "the run id must be 1-128 characters of A-Z a-z 0-9 . _ : -"})
+	errs, ok := r.validateRun()
+	if !ok {
 		return false
-	}
-	r.res.RunID = r.in.RunID
-	var errs []RunError
-	switch in.Approval {
-	case ApproveAll, ApproveAdditiveOnly, ApproveNone:
-	default:
-		errs = append(errs, RunError{Message: "the approval rule must be all, additive-only or none"})
-	}
-	if msg := checkConcurrentLockTimeout(in.ConcurrentLockTimeout); msg != "" {
-		errs = append(errs, RunError{Message: msg})
 	}
 	ns, err := ownedNamespaces(in.Namespaces)
 	if err != nil {
@@ -621,12 +603,8 @@ func (r *runner) declarativeSession(ctx context.Context) {
 		}
 	}
 
-	approvedSet := map[string]bool{}
-	for _, n := range r.in.Approved {
-		approvedSet[n] = true
-	}
 	for _, p := range pending {
-		approved := p.kind == kindDeclarativeCreate || r.approves(approvedSet, p.version.Ref, p.destructive)
+		approved := p.kind == kindDeclarativeCreate || r.approves(p.version.Ref, p.destructive)
 		r.res.Pending = append(r.res.Pending, PendingStep{Name: p.display, Destructive: p.destructive, Approved: approved})
 		if !approved {
 			r.res.Verdict = VerdictNeedsApproval
@@ -1130,13 +1108,17 @@ func (r *runner) refuseMismatch(p declPending, done int, live *catalog, base *ba
 // backoff, up to maxAttempts like a statement, and does not count as a change of the
 // catalog; what names the read in the log and in the error when the lock outlasts that.
 func (r *runner) readLiveCatalog(ctx context.Context, what string) (*catalog, error) {
-	var prev *catalog
-	var lastErr error
 	locked := 0
-	for read := 0; read < catalogReadAttempts; {
-		cat, err := r.readCatalogTx(ctx)
-		var pgErr *pgconn.PgError
-		if err != nil && errors.As(err, &pgErr) && pgErr.Code == "55P03" && ctx.Err() == nil {
+	read := func() (*catalog, error) {
+		for {
+			cat, err := r.readCatalogTx(ctx)
+			var pgErr *pgconn.PgError
+			if err == nil || !errors.As(err, &pgErr) || pgErr.Code != "55P03" || ctx.Err() != nil {
+				if h := r.in.hooks; err == nil && h != nil && h.afterCatalogRead != nil {
+					h.afterCatalogRead()
+				}
+				return cat, err
+			}
 			locked++
 			// The read before a lock timeout still counts: two reads that agree show
 			// the catalog the same at both.
@@ -1148,26 +1130,8 @@ func (r *runner) readLiveCatalog(ctx context.Context, what string) (*catalog, er
 			}
 			return nil, &catalogLockError{err: pgErr, what: what, attempts: locked}
 		}
-		read++
-		if err != nil {
-			if errors.Is(err, ErrUnsupportedServer) || ctx.Err() != nil {
-				return nil, err
-			}
-			lastErr, prev = err, nil
-			continue
-		}
-		if h := r.in.hooks; h != nil && h.afterCatalogRead != nil {
-			h.afterCatalogRead()
-		}
-		if prev != nil && prev.hash() == cat.hash() {
-			return cat, nil
-		}
-		lastErr, prev = nil, cat
 	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, runnerErrorf("the catalog kept changing while the run read it")
+	return readUntilStable(ctx, read, runnerErrorf("the catalog kept changing while the run read it"))
 }
 
 func (r *runner) readCatalogTx(ctx context.Context) (*catalog, error) {

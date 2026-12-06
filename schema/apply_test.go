@@ -757,7 +757,7 @@ func TestApplyLedgerNameWithQuoteAndBackslash(t *testing.T) {
 	d := newTestDB(t)
 	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
 	d.exec(`INSERT INTO zentoris.schema_migrations (name, checksum, kind, status, run_id) VALUES ($1, $2, 'versioned', 'applied', 'by-hand')`,
-		`000_a"b\c.sql`, Checksum([]byte("SELECT 1;")))
+		`000_a"b\c.sql`, checksum([]byte("SELECT 1;")))
 	r := d.apply(ApplyInput{Files: files("001_t.sql", createT, "002_col.sql", "ALTER TABLE t ADD COLUMN c int;")})
 	wantVerdict(t, r, VerdictApplied)
 	wantEqual(t, "steps", stepNames(r.res.Steps), []string{"002_col.sql"})

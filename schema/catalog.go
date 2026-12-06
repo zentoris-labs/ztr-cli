@@ -210,12 +210,21 @@ func readStableCatalog(ctx context.Context, db TxBeginner, namespaces []string) 
 	if err != nil {
 		return nil, err
 	}
+	return readUntilStable(ctx, func() (*catalog, error) { return readCatalogOnce(ctx, db, ns) }, ErrCatalogUnstable)
+}
+
+// readUntilStable calls read until two reads in a row hash alike, at most
+// catalogReadAttempts times, and returns unstable when they never do. A failed read is
+// retried unless the context ended, the server is unsupported or a lock outlasted its
+// retries; when every read failed, the last error is returned.
+func readUntilStable(ctx context.Context, read func() (*catalog, error), unstable error) (*catalog, error) {
 	var lastErr error
 	var prev *catalog
 	for range catalogReadAttempts {
-		cat, err := readCatalogOnce(ctx, db, ns)
+		cat, err := read()
 		if err != nil {
-			if errors.Is(err, ErrUnsupportedServer) || ctx.Err() != nil {
+			var lockErr *catalogLockError
+			if errors.Is(err, ErrUnsupportedServer) || errors.As(err, &lockErr) || ctx.Err() != nil {
 				return nil, err
 			}
 			lastErr, prev = err, nil
@@ -229,7 +238,7 @@ func readStableCatalog(ctx context.Context, db TxBeginner, namespaces []string) 
 	if lastErr != nil {
 		return nil, lastErr
 	}
-	return nil, ErrCatalogUnstable
+	return nil, unstable
 }
 
 // readCatalogOnce reads the catalog in one read-only transaction.
@@ -280,10 +289,8 @@ type catalog struct {
 // for NULL. namespaces, when not nil, is the query's only parameter, $1 (a text[]).
 type catalogQuery func(ctx context.Context, q string, namespaces []string) ([]catalogRow, error)
 
-// sqlCatalogQuery reads through tx, a *sql.Tx in practice.
-func sqlCatalogQuery(tx interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}) catalogQuery {
+// sqlCatalogQuery reads through tx.
+func sqlCatalogQuery(tx *sql.Tx) catalogQuery {
 	return func(ctx context.Context, q string, namespaces []string) ([]catalogRow, error) {
 		var args []any
 		if namespaces != nil {
@@ -372,8 +379,7 @@ func readCatalog(ctx context.Context, q catalogQuery, namespaces []string) (*cat
 	return cat, nil
 }
 
-// catalogHashTag starts every digest's input. It names the algorithm version, so the same
-// rows under another version never hash alike.
+// catalogHashTag starts every digest's input.
 const catalogHashTag = "zentoris-catalog-hash/1"
 
 // hash computes the digest of the catalog. The encoding is part of CatalogHashAlgorithm:

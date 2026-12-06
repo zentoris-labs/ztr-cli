@@ -11,14 +11,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
-)
 
-// The limits the platform enforces on a component's schema files, mirrored so a directory that
-// cannot be published is named against the local file that broke it, before anything is uploaded.
-const (
-	SchemaFileCountMax  = 2000
-	SchemaFileBytesMax  = 2 * 1024 * 1024
-	SchemaTotalBytesMax = 8 * 1024 * 1024
+	"github.com/zentoris-labs/ztr-cli/schema"
 )
 
 // schemaExtension is the one file shape a schema directory contributes, matched case-sensitively.
@@ -117,8 +111,8 @@ func (s SchemaDir) Expand(baseDir string) ([]InlinedFile, error) {
 		if err != nil {
 			return nil, err
 		}
-		if info.Size() > SchemaFileBytesMax {
-			return nil, fmt.Errorf("%s: %d bytes exceeds the %d byte limit for one file", name, info.Size(), SchemaFileBytesMax)
+		if info.Size() > schema.MaxFileBytes {
+			return nil, fmt.Errorf("%s: %d bytes exceeds the %d byte limit for one file", name, info.Size(), schema.MaxFileBytes)
 		}
 		total += info.Size()
 		candidates = append(candidates, candidate{name: name, size: info.Size()})
@@ -126,11 +120,11 @@ func (s SchemaDir) Expand(baseDir string) ([]InlinedFile, error) {
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("%s: no %s files", s.Dir, schemaExtension)
 	}
-	if len(candidates) > SchemaFileCountMax {
-		return nil, fmt.Errorf("%s: %d files exceeds the limit of %d", s.Dir, len(candidates), SchemaFileCountMax)
+	if len(candidates) > schema.MaxFiles {
+		return nil, fmt.Errorf("%s: %d files exceeds the limit of %d", s.Dir, len(candidates), schema.MaxFiles)
 	}
-	if total > SchemaTotalBytesMax {
-		return nil, fmt.Errorf("%s: %d bytes in total exceeds the %d byte limit", s.Dir, total, SchemaTotalBytesMax)
+	if total > schema.MaxTotalBytes {
+		return nil, fmt.Errorf("%s: %d bytes in total exceeds the %d byte limit", s.Dir, total, schema.MaxTotalBytes)
 	}
 
 	files := map[string]any{}
@@ -148,8 +142,8 @@ func (s SchemaDir) Expand(baseDir string) ([]InlinedFile, error) {
 			return nil, fmt.Errorf("%s: contains a NUL byte, which SQL text cannot carry", c.name)
 		}
 		readTotal += len(content)
-		if readTotal > SchemaTotalBytesMax {
-			return nil, fmt.Errorf("%s: %d bytes in total exceeds the %d byte limit", s.Dir, readTotal, SchemaTotalBytesMax)
+		if readTotal > schema.MaxTotalBytes {
+			return nil, fmt.Errorf("%s: %d bytes in total exceeds the %d byte limit", s.Dir, readTotal, schema.MaxTotalBytes)
 		}
 		files[c.name] = string(content)
 		read = append(read, InlinedFile{Name: c.name, Bytes: len(content)})
@@ -182,12 +176,12 @@ func readSchemaFile(path string) ([]byte, error) {
 	if !opened.Mode().IsRegular() || !linked.Mode().IsRegular() || !os.SameFile(opened, linked) {
 		return nil, fmt.Errorf("changed into something other than a regular file while being read")
 	}
-	content, err := io.ReadAll(io.LimitReader(f, SchemaFileBytesMax+1))
+	content, err := io.ReadAll(io.LimitReader(f, schema.MaxFileBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(content) > SchemaFileBytesMax {
-		return nil, fmt.Errorf("more than %d bytes, the limit for one file", SchemaFileBytesMax)
+	if len(content) > schema.MaxFileBytes {
+		return nil, fmt.Errorf("more than %d bytes, the limit for one file", schema.MaxFileBytes)
 	}
 	return content, nil
 }
@@ -196,9 +190,6 @@ func readSchemaFile(path string) ([]byte, error) {
 // the bound: the git work tree around the definition file, or with no work tree, the definition
 // file's own directory.
 func resolveSchemaDir(baseDir, dir string) (string, error) {
-	if strings.TrimSpace(dir) == "" {
-		return "", fmt.Errorf("schema dir is empty")
-	}
 	if filepath.IsAbs(dir) || strings.HasPrefix(dir, "/") {
 		return "", fmt.Errorf("%s: dir must be relative to the definition file", dir)
 	}

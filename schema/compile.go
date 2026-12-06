@@ -37,7 +37,7 @@ var ErrUnsupportedType = errors.New("schema: unsupported compile type")
 // A file set that is merely refused is not an error: it yields a report.
 var ErrInvalidInput = errors.New("schema: invalid compile input")
 
-// digestPattern matches a Checksum value.
+// digestPattern matches a FileReport.Checksum value.
 var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // VersionedInput is a versioned compile request: a version's complete file set and the
@@ -46,8 +46,8 @@ type VersionedInput struct {
 	// Files maps each file name to its content: the version's whole set, not only the
 	// files it adds.
 	Files map[string]string `json:"files"`
-	// ParentFileDigests maps each file name of the parent set to its Checksum. Empty or
-	// absent when there is no parent.
+	// ParentFileDigests maps each file name of the parent set to its checksum, as
+	// FileReport.Checksum. Empty or absent when there is no parent.
 	ParentFileDigests map[string]string `json:"parentFileDigests,omitempty"`
 }
 
@@ -256,7 +256,7 @@ func Compile(typ string, in io.Reader, out io.Writer) error {
 		}
 		req.Files[name] = *content
 	}
-	for _, name := range SortedNames(req.Files) {
+	for name := range req.Files {
 		if len(name) > maxNameBytes {
 			return fmt.Errorf("%w: a file name is longer than %d bytes", ErrInvalidInput, maxNameBytes)
 		}

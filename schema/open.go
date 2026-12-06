@@ -92,18 +92,8 @@ type ConnectError struct {
 	text string
 }
 
-// Error renders the failure as one line starting "schema: connect to database: ". For a
-// ConnectError built by the caller, without Open's text, it is derived from the fields.
-func (e *ConnectError) Error() string {
-	if e.text != "" {
-		return e.text
-	}
-	text := "the connection failed"
-	if e.SQLState != "" {
-		text = refusalText(e.SQLState, e.Condition)
-	}
-	return connectErrorText(e.Err, text)
-}
+// Error renders the failure as one line starting "schema: connect to database: ".
+func (e *ConnectError) Error() string { return e.text }
 
 // Unwrap returns Err.
 func (e *ConnectError) Unwrap() error { return e.Err }

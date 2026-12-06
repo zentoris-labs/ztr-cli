@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/zentoris-labs/ztr-cli/schema"
 )
 
 // definitionWithSchemaDir builds a definition whose one database component reads its schema from dir.
@@ -303,7 +305,7 @@ func TestSchemaDirFileRulesAndLimits(t *testing.T) {
 			name: "the file count limit is accepted",
 			setup: func(t *testing.T, dir string) {
 				files := map[string]string{}
-				for i := 0; i < SchemaFileCountMax; i++ {
+				for i := 0; i < schema.MaxFiles; i++ {
 					files[fmt.Sprintf("%05d.sql", i)] = ";"
 				}
 				writeFiles(t, dir, files)
@@ -313,23 +315,23 @@ func TestSchemaDirFileRulesAndLimits(t *testing.T) {
 			name: "one file over the count limit is refused",
 			setup: func(t *testing.T, dir string) {
 				files := map[string]string{}
-				for i := 0; i <= SchemaFileCountMax; i++ {
+				for i := 0; i <= schema.MaxFiles; i++ {
 					files[fmt.Sprintf("%05d.sql", i)] = ";"
 				}
 				writeFiles(t, dir, files)
 			},
-			wantErr: fmt.Sprintf("%d files exceeds the limit of %d", SchemaFileCountMax+1, SchemaFileCountMax),
+			wantErr: fmt.Sprintf("%d files exceeds the limit of %d", schema.MaxFiles+1, schema.MaxFiles),
 		},
 		{
 			name: "a file at the per-file limit is accepted",
 			setup: func(t *testing.T, dir string) {
-				writeFiles(t, dir, map[string]string{"0001.sql": big(SchemaFileBytesMax)})
+				writeFiles(t, dir, map[string]string{"0001.sql": big(schema.MaxFileBytes)})
 			},
 		},
 		{
 			name: "a file over the per-file limit is refused",
 			setup: func(t *testing.T, dir string) {
-				writeFiles(t, dir, map[string]string{"0001.sql": big(SchemaFileBytesMax + 1)})
+				writeFiles(t, dir, map[string]string{"0001.sql": big(schema.MaxFileBytes + 1)})
 			},
 			wantErr: "0001.sql: 2097153 bytes exceeds the 2097152 byte limit for one file",
 		},
@@ -337,8 +339,8 @@ func TestSchemaDirFileRulesAndLimits(t *testing.T) {
 			name: "the total limit is accepted",
 			setup: func(t *testing.T, dir string) {
 				writeFiles(t, dir, map[string]string{
-					"1.sql": big(SchemaFileBytesMax), "2.sql": big(SchemaFileBytesMax),
-					"3.sql": big(SchemaFileBytesMax), "4.sql": big(SchemaFileBytesMax),
+					"1.sql": big(schema.MaxFileBytes), "2.sql": big(schema.MaxFileBytes),
+					"3.sql": big(schema.MaxFileBytes), "4.sql": big(schema.MaxFileBytes),
 				})
 			},
 		},
@@ -346,8 +348,8 @@ func TestSchemaDirFileRulesAndLimits(t *testing.T) {
 			name: "over the total limit is refused",
 			setup: func(t *testing.T, dir string) {
 				writeFiles(t, dir, map[string]string{
-					"1.sql": big(SchemaFileBytesMax), "2.sql": big(SchemaFileBytesMax),
-					"3.sql": big(SchemaFileBytesMax), "4.sql": big(SchemaFileBytesMax), "5.sql": ";",
+					"1.sql": big(schema.MaxFileBytes), "2.sql": big(schema.MaxFileBytes),
+					"3.sql": big(schema.MaxFileBytes), "4.sql": big(schema.MaxFileBytes), "5.sql": ";",
 				})
 			},
 			wantErr: "8388609 bytes in total exceeds the 8388608 byte limit",
@@ -455,7 +457,7 @@ func TestReadSchemaFileRechecksTheOpenFile(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
 		"target.txt": "SELECT 1;",
-		"big.sql":    strings.Repeat("x", SchemaFileBytesMax+1),
+		"big.sql":    strings.Repeat("x", schema.MaxFileBytes+1),
 		"ok.sql":     "SELECT 1;",
 	})
 	symlink(t, "target.txt", filepath.Join(dir, "link.sql"))

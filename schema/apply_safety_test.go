@@ -266,7 +266,7 @@ func TestApplyResumesAChangedFileOnlyIfItsRunStatementsAreUnchanged(t *testing.T
 		wantVerdict(t, r, VerdictApplied)
 		wantEqual(t, "resumed from", r.res.Steps[0].ResumedFrom, 2)
 		wantEqual(t, "ledger", d.ledger(), []string{"001_h.sql versioned applied 3"})
-		wantEqual(t, "checksum", d.strings(`SELECT checksum FROM zentoris.schema_migrations`), []string{Checksum([]byte(fixed))})
+		wantEqual(t, "checksum", d.strings(`SELECT checksum FROM zentoris.schema_migrations`), []string{checksum([]byte(fixed))})
 		wantEqual(t, "rows", d.strings(`SELECT count(*)::text FROM hits`), []string{"1"})
 	})
 	t.Run("a changed statement that already ran is refused", func(t *testing.T) {
@@ -363,7 +363,7 @@ func TestApplyDropsOnlyTheIndexesTheStatementLeft(t *testing.T) {
 			// A crash after the snapshot: every INVALID index below is new to the run.
 			d.exec(`DELETE FROM zentoris.schema_migrations WHERE name = '002_idx.sql'`)
 			d.exec(`INSERT INTO zentoris.schema_migrations (name, checksum, kind, status, run_id, invalid_indexes_before, cleanup_target)
-	VALUES ('002_idx.sql', $1, 'versioned', 'running', 'r', '{}', 'd'::regclass::oid::text || ':' || $2)`, Checksum(set["002_idx.sql"]), tc.index)
+	VALUES ('002_idx.sql', $1, 'versioned', 'running', 'r', '{}', 'd'::regclass::oid::text || ':' || $2)`, checksum(set["002_idx.sql"]), tc.index)
 			invalid("d_v", "d")
 			invalid("d_w", "d")
 			invalid("o_v", "o")

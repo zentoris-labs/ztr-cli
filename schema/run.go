@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -124,7 +125,6 @@ type runner struct {
 	concurrentLockTimeout time.Duration
 	maxAttempts           int
 	backoff               func(int) time.Duration
-	lockPoll              time.Duration
 	keepAliveEvery        time.Duration
 	afterUnit             func(string, int, uint32)
 	onLockTimeout         func(string, int)
@@ -168,7 +168,7 @@ func atLeastMillisecond(d time.Duration) time.Duration {
 }
 
 func (r *runner) settings() {
-	r.lockTimeout, r.maxAttempts, r.backoff, r.lockPoll = defaultLockTimeout, defaultMaxAttempts, defaultBackoff, defaultLockPoll
+	r.lockTimeout, r.maxAttempts, r.backoff = defaultLockTimeout, defaultMaxAttempts, defaultBackoff
 	r.keepAliveEvery = defaultKeepAlive
 	r.concurrentLockTimeout = atLeastMillisecond(cmp.Or(r.in.ConcurrentLockTimeout, defaultConcurrentLockTimeout))
 	if h := r.in.hooks; h != nil {
@@ -180,9 +180,6 @@ func (r *runner) settings() {
 		}
 		if h.backoff != nil {
 			r.backoff = h.backoff
-		}
-		if h.lockPoll > 0 {
-			r.lockPoll = h.lockPoll
 		}
 		if h.keepAliveEvery > 0 {
 			r.keepAliveEvery = h.keepAliveEvery
@@ -215,8 +212,10 @@ func (r *runner) fail(e RunError) {
 	r.logf("failed: %s", strings.TrimPrefix(e.Error(), "schema: "))
 }
 
-// validate checks the input before connecting.
-func (r *runner) validate() bool {
+// validateRun sets the run id, generating one when the input has none, and checks the
+// settings Apply and ApplyDeclarative share. It refuses the run and returns false for a
+// malformed run id; the other problems are returned.
+func (r *runner) validateRun() ([]RunError, bool) {
 	in := &r.in
 	if in.RunID == "" {
 		b := make([]byte, 16)
@@ -224,7 +223,7 @@ func (r *runner) validate() bool {
 		in.RunID = hex.EncodeToString(b)
 	} else if !runIDPattern.MatchString(in.RunID) {
 		r.refuse(RunError{Message: "the run id must be 1-128 characters of A-Z a-z 0-9 . _ : -"})
-		return false
+		return nil, false
 	}
 	r.res.RunID = in.RunID
 	var errs []RunError
@@ -232,6 +231,19 @@ func (r *runner) validate() bool {
 	case ApproveAll, ApproveAdditiveOnly, ApproveNone:
 	default:
 		errs = append(errs, RunError{Message: "the approval rule must be all, additive-only or none"})
+	}
+	if d := in.ConcurrentLockTimeout; d < 0 || d > maxConcurrentLockTimeout {
+		errs = append(errs, RunError{Message: fmt.Sprintf("the concurrent lock timeout must be 0 to %dms", maxConcurrentLockTimeout.Milliseconds())})
+	}
+	return errs, true
+}
+
+// validate checks the input before connecting.
+func (r *runner) validate() bool {
+	in := &r.in
+	errs, ok := r.validateRun()
+	if !ok {
+		return false
 	}
 	total := 0
 	for _, c := range in.Files {
@@ -251,9 +263,6 @@ func (r *runner) validate() bool {
 	}
 	if bad > 0 {
 		errs = append(errs, RunError{Message: fmt.Sprintf("%d file names are not valid migration names: %s", bad, checkName("."))})
-	}
-	if msg := checkConcurrentLockTimeout(in.ConcurrentLockTimeout); msg != "" {
-		errs = append(errs, RunError{Message: msg})
 	}
 	if in.Adopt != nil && in.Baseline != "" {
 		errs = append(errs, RunError{Message: "adopt and baseline exclude each other"})
@@ -276,15 +285,6 @@ func (r *runner) validate() bool {
 		return false
 	}
 	return true
-}
-
-// checkConcurrentLockTimeout explains why d is not a valid concurrent lock timeout, or
-// returns "".
-func checkConcurrentLockTimeout(d time.Duration) string {
-	if d < 0 || d > maxConcurrentLockTimeout {
-		return fmt.Sprintf("the concurrent lock timeout must be 0 to %dms", maxConcurrentLockTimeout.Milliseconds())
-	}
-	return ""
 }
 
 // splitTable splits "<schema>.<table>" into its two plain identifiers.
@@ -444,7 +444,7 @@ func (r *runner) acquireLock(ctx context.Context) bool {
 			waiting = true
 		}
 		select {
-		case <-time.After(r.lockPoll):
+		case <-time.After(defaultLockPoll):
 		case <-ctx.Done():
 			r.fail(filterError(ctx.Err(), "", 0))
 			return false
@@ -571,17 +571,13 @@ func (r *runner) session(ctx context.Context) {
 		case !inSet && displayName(row.name) != "":
 			r.res.Notes = append(r.res.Notes, Finding{Rule: noteMissing, File: row.name,
 				Message: "the ledger records this file and the set no longer has it; its changes stay in the database"})
-		case inSet && row.status == statusApplied && Checksum(content) != row.checksum:
+		case inSet && row.status == statusApplied && checksum(content) != row.checksum:
 			refusals = append(refusals, RunError{File: row.name,
 				Message: "the file's checksum differs from the one the ledger recorded when it was applied; an applied migration must never change"})
 		}
 	}
 
 	var pending []pendingStep
-	approvedSet := map[string]bool{}
-	for _, n := range r.in.Approved {
-		approvedSet[n] = true
-	}
 	for _, name := range SortedNames(r.in.Files) {
 		row, ok := known[name]
 		if ok && row.status == statusApplied {
@@ -608,7 +604,7 @@ func (r *runner) session(ctx context.Context) {
 			}
 		}
 		pending = append(pending, p)
-		approved := initialReplay || r.approves(approvedSet, name, rep.Destructive)
+		approved := initialReplay || r.approves(name, rep.Destructive)
 		r.res.Pending = append(r.res.Pending, PendingStep{Name: name, Destructive: rep.Destructive, Approved: approved})
 	}
 	if len(refusals) > 0 {
@@ -680,10 +676,10 @@ func (r *runner) session(ctx context.Context) {
 	r.res.Verdict = VerdictApplied
 }
 
-// approves reports whether the run's approval rule, or the list of approved steps
-// (approvedSet), approves the step name.
-func (r *runner) approves(approvedSet map[string]bool, name string, destructive bool) bool {
-	return r.in.Approval == ApproveAll || approvedSet[name] || (r.in.Approval == ApproveAdditiveOnly && !destructive)
+// approves reports whether the run's approval rule, or the list of approved steps,
+// approves the step name.
+func (r *runner) approves(name string, destructive bool) bool {
+	return r.in.Approval == ApproveAll || slices.Contains(r.in.Approved, name) || (r.in.Approval == ApproveAdditiveOnly && !destructive)
 }
 
 // unit runs fn in a new session, so every unit starts from the same state whether the
@@ -827,8 +823,8 @@ func (r *runner) runStatement(ctx context.Context, file string, k int, s Stateme
 }
 
 // longWaitEvery is how often a concurrent index statement that is still running is
-// reported after the first report; a package var so a test can shorten it.
-var longWaitEvery = time.Minute
+// reported after the first report.
+const longWaitEvery = time.Minute
 
 // whileRunning reports in the log, once the statement has run for the run's lock timeout
 // and then every longWaitEvery, that statement stmt of file is still running, so a long
@@ -907,7 +903,7 @@ func (r *runner) adopt(ctx context.Context) (rows []ledgerRow, adoption *Adoptio
 	case r.in.Baseline != "":
 		for _, name := range SortedNames(r.in.Files) {
 			if name <= r.in.Baseline {
-				rows = append(rows, ledgerRow{name: name, checksum: Checksum(r.in.Files[name]), kind: kindBaseline, status: statusApplied})
+				rows = append(rows, ledgerRow{name: name, checksum: checksum(r.in.Files[name]), kind: kindBaseline, status: statusApplied})
 			}
 		}
 		return rows, &AdoptionResult{Tool: "baseline", Baseline: r.in.Baseline}, false, true
@@ -924,7 +920,7 @@ func (r *runner) adopt(ctx context.Context) (rows []ledgerRow, adoption *Adoptio
 				case checkName(name) != "":
 					bad++
 				case inSet:
-					rows = append(rows, ledgerRow{name: name, checksum: Checksum(r.in.Files[name]), kind: kindAdopted, status: statusApplied})
+					rows = append(rows, ledgerRow{name: name, checksum: checksum(r.in.Files[name]), kind: kindAdopted, status: statusApplied})
 				default:
 					r.res.Notes = append(r.res.Notes, Finding{Rule: noteJournalExtra, File: name,
 						Message: "the adopted journal records this file and the set does not have it"})

@@ -275,14 +275,9 @@ func readTestCatalog(t *testing.T, db TxBeginner, ns []string) (*catalog, Catalo
 	if err != nil {
 		t.Fatalf("ownedNamespaces: %v", err)
 	}
-	tx, err := db.BeginTx(context.Background(), nil)
+	cat, err := readCatalogOnce(context.Background(), db, norm)
 	if err != nil {
-		t.Fatalf("BeginTx: %v", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	cat, err := readCatalog(context.Background(), sqlCatalogQuery(tx), norm)
-	if err != nil {
-		t.Fatalf("readCatalog: %v", err)
+		t.Fatalf("readCatalogOnce: %v", err)
 	}
 	return cat, cat.hash()
 }

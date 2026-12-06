@@ -1,7 +1,6 @@
 package schema
 
 import (
-	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -33,9 +32,9 @@ const maxNameBytes = 255
 // the header rule (readHeader) does not count.
 var directive = regexp.MustCompile(`^--\s*(?:zentoris|atlas):txmode\b\s*(.*?)\s*$`)
 
-// Checksum returns the checksum of a migration file's content: "sha256:" and the
+// checksum returns the checksum of a migration file's content: "sha256:" and the
 // lower-case hex SHA-256 of the exact bytes, with no newline or encoding normalization.
-func Checksum(content []byte) string {
+func checksum(content []byte) string {
 	sum := sha256.Sum256(content)
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
@@ -62,7 +61,7 @@ type Finding struct {
 type FileReport struct {
 	// Name is the file name, for example "20260101120000_create_users.sql".
 	Name string `json:"name"`
-	// Checksum is Checksum of the file's content.
+	// Checksum is "sha256:" and the lower-case hex SHA-256 of the file's exact bytes.
 	Checksum string `json:"checksum"`
 	// New is true when the file is not in the parent set.
 	New bool `json:"new"`
@@ -94,16 +93,6 @@ type migration struct {
 	Statements    []Statement
 }
 
-// parseMigration parses one migration file. It fails when the file would be refused by
-// the compile checks (see AnalyzeFile), naming the first refusal.
-func parseMigration(name string, content []byte) (migration, error) {
-	rep, stmts := analyzeFile(name, content)
-	if rep.Refused {
-		return migration{}, fmt.Errorf("schema: %s: refused: %s", cmp.Or(rep.Name, "migration file"), rep.Refusals[0].Message)
-	}
-	return migration{Name: name, Checksum: rep.Checksum, Transactional: rep.Transactional, Statements: stmts}, nil
-}
-
 // AnalyzeFile runs every per-file check on one migration file: its name, size and
 // encoding, the transaction-mode directive, statement splitting, the refusal of
 // statements that cannot run in a transaction in a transactional file, destructive
@@ -118,7 +107,7 @@ func AnalyzeFile(name string, content []byte) FileReport {
 func analyzeFile(name string, content []byte) (FileReport, []Statement) {
 	rep := FileReport{
 		Name:               displayName(name),
-		Checksum:           Checksum(content),
+		Checksum:           checksum(content),
 		Transactional:      true,
 		Refusals:           []Finding{},
 		DestructiveChanges: []Finding{},

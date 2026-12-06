@@ -270,7 +270,7 @@ func TestAnalyzeFile(t *testing.T) {
 			if rep.Refused != (len(tc.refusals) > 0) || rep.Destructive != (len(tc.destructive) > 0) {
 				t.Errorf("refused = %v, destructive = %v", rep.Refused, rep.Destructive)
 			}
-			if rep.Checksum != Checksum([]byte(tc.sql)) {
+			if rep.Checksum != checksum([]byte(tc.sql)) {
 				t.Errorf("checksum = %s", rep.Checksum)
 			}
 			for _, f := range append(append(append(rep.Refusals, rep.DestructiveChanges...), rep.Hazards...), rep.Lint...) {
@@ -345,34 +345,14 @@ func TestRefusedNameIsNotEchoed(t *testing.T) {
 	if rep.Name != "" || !rep.Refused {
 		t.Errorf("report = %+v", rep)
 	}
-	if _, err := parseMigration(name, []byte("SELECT 1;")); err == nil || strings.Contains(err.Error(), name) {
-		t.Errorf("err = %v", err)
-	}
 }
 
 func TestChecksum(t *testing.T) {
-	if got, want := Checksum([]byte("")), "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; got != want {
-		t.Errorf("Checksum(empty) = %s, want %s", got, want)
+	if got, want := checksum([]byte("")), "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; got != want {
+		t.Errorf("checksum(empty) = %s, want %s", got, want)
 	}
-	if Checksum([]byte("a\n")) == Checksum([]byte("a\r\n")) {
+	if checksum([]byte("a\n")) == checksum([]byte("a\r\n")) {
 		t.Error("line endings must not be normalized")
-	}
-}
-
-func TestParseMigration(t *testing.T) {
-	m, err := parseMigration("002_x.sql", []byte(noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a);\nANALYZE t;"))
-	if err != nil {
-		t.Fatalf("parseMigration: %v", err)
-	}
-	if m.Transactional || len(m.Statements) != 2 || !m.Statements[0].RunsAlone || m.Statements[1].RunsAlone {
-		t.Errorf("migration = %+v", m)
-	}
-	if m.Checksum == "" || m.Name != "002_x.sql" {
-		t.Errorf("migration = %+v", m)
-	}
-	_, err = parseMigration("003_x.sql", []byte("CREATE INDEX CONCURRENTLY i ON t (a);"))
-	if err == nil || !strings.Contains(err.Error(), "003_x.sql") || !strings.Contains(err.Error(), "txmode none") {
-		t.Errorf("err = %v", err)
 	}
 }
 

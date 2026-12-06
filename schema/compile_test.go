@@ -60,7 +60,7 @@ func TestCompileAcceptsEmptySetAndHidesRefusedNames(t *testing.T) {
 	}
 	rep := CompileVersioned(VersionedInput{
 		Files:             map[string]string{"bad name.sql": "SELECT 1;"},
-		ParentFileDigests: map[string]string{"zzz.sql": Checksum(nil)},
+		ParentFileDigests: map[string]string{"zzz.sql": checksum(nil)},
 	})
 	b, _ := json.Marshal(rep)
 	if strings.Contains(string(b), "bad name") || rep.Accepted || !rep.Files[0].Refused || len(rep.Refusals) != 0 {
@@ -122,7 +122,7 @@ func TestCompileVersioned(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			in := VersionedInput{Files: tc.files, ParentFileDigests: map[string]string{}}
 			for n, c := range tc.parent {
-				in.ParentFileDigests[n] = Checksum([]byte(c))
+				in.ParentFileDigests[n] = checksum([]byte(c))
 			}
 			rep := CompileVersioned(in)
 			if ids := ruleIDs(rep.Refusals); !reflect.DeepEqual(ids, tc.refusals) {
@@ -206,7 +206,7 @@ func TestCompileVersionedBoundsFindings(t *testing.T) {
 }
 
 func TestCompileErrors(t *testing.T) {
-	digest := Checksum(nil)
+	digest := checksum(nil)
 	cases := []struct {
 		name, typ, in string
 		want          error
@@ -284,7 +284,7 @@ func TestCompileReportSizeBound(t *testing.T) {
 	req := VersionedInput{Files: map[string]string{}, ParentFileDigests: map[string]string{}}
 	for i := range MaxFiles {
 		req.Files[name("a", i)] = "VACUUM;LOCK t;DROP TABLE u;"
-		req.ParentFileDigests[name("b", i)] = Checksum(nil)
+		req.ParentFileDigests[name("b", i)] = checksum(nil)
 	}
 	in, err := json.Marshal(req)
 	if err != nil {
