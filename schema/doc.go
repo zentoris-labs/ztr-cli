@@ -133,8 +133,8 @@
 // backoff a bounded number of times; the run's context is its only other time limit. A
 // concurrent index statement (CREATE INDEX CONCURRENTLY, REINDEX ... CONCURRENTLY, DROP
 // INDEX CONCURRENTLY) waits for every older transaction in the database, so it runs
-// under a longer lock timeout, ten minutes by default, for each wait, and fails without
-// another attempt when a wait runs out.
+// under a longer lock timeout of ten minutes for each wait, and fails without another
+// attempt when a wait runs out.
 //
 // A transactional file and its ledger row commit together. A txmode none file resumes
 // after the last statement it recorded; it may change only in the statements it has not

@@ -63,9 +63,6 @@ other consumer to copy it, and two copies of migration semantics drift.
 - Running the full test suite locally needs a PostgreSQL to cover `schema`, for example
   `docker run --rm -e POSTGRES_PASSWORD=<any> -p 5432:5432 postgres:17` with
   `ZENTORIS_TEST_DATABASE_URL=postgres://postgres:<any>@localhost:5432/postgres?sslmode=disable`.
-- The package opens a connection, checks migration files, applies them (Apply), computes the
-  canonical catalog hash of a database's namespaces (HashCatalog, ReadCatalog) and applies a
-  declarative schema (ApplyDeclarative), all under the promise above.
 - Its integration tests create a throwaway database, and sometimes a role, per test, and one
   makes a table a member of an installed extension, so the test role must be a superuser (the
   `postgres` superuser of the container above is one).

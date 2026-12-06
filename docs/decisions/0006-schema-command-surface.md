@@ -25,8 +25,10 @@ Each of those is a new flag, and one of them a new environment variable: public 
    inside the command rather than used as the flag's default, so `--help` cannot show it; it
    never appears in the output, and the errors `schema.Open` returns never quote it. A
    blank `--database-url` falls back to the environment variable. The `schema` commands
-   take no positional arguments and report a malformed flag without quoting it, so a URL
-   typed without its flag, or with a mistyped one, is not echoed back either.
+   take no positional arguments and report a flag they cannot parse without quoting it, so
+   a URL typed without its flag, or with a mistyped one, is not echoed back either. A
+   malformed `--domain` is the exception: the domain validation quotes it, as for every
+   command.
 
 3. **Adoption mirrors the definition, nothing more.** `--adopt-dbup-table <schema>.<table>` is
    the definition's `adopt` (`{"tool": "dbup", "table": ...}`); `--baseline <file>` is the
@@ -47,9 +49,7 @@ Each of those is a new flag, and one of them a new environment variable: public 
 
 5. **No other knobs.** No run id, parent set, timeout or output-format flag, and no flags
    for the user, password or database name: fields the URL leaves out come from the
-   standard libpq `PG*` environment variables, as `schema.Open` reads them, so
-   `--database-url postgres://localhost:5432` with `PGUSER`, `PGPASSWORD` and `PGDATABASE`
-   set uses those. `lint` checks a
+   standard libpq `PG*` environment variables, as `schema.Open` reads them. `lint` checks a
    set on its own (with no parent), so the rules that compare a set with the one it follows
    (a new file sorting before an older one, a changed older file) are not part of `lint`;
    `apply` refuses a changed file through its ledger instead.

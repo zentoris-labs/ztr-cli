@@ -69,11 +69,8 @@ schema/            EXPORTED library: migrations (lint, compile, apply) and decla
   (e.g. a tunable retry interval) rather than reaching for globals in tests.
 - **Tests ship with the change.** Table-driven where it fits; a bug fix gets a regression
   test that fails before the fix. Network is faked with an in-process `httptest` server -
-  tests never reach a real endpoint. **One exception:** tests that need a database (those of
-  the `schema` package and of the `schema` command) run against a real PostgreSQL named by
-  `ZENTORIS_TEST_DATABASE_URL` and SKIP when it is unset (CI sets it to a `postgres` service
-  container); a set but unreachable URL fails the test, and so does an unset one when
-  `CI=true`. That variable is test-only, not a CLI setting.
+  tests never reach a real endpoint. The one exception, tests of the `schema` package and
+  command that need a PostgreSQL, follows `docs/decisions/0005`.
 
 ## Commit and PR style
 

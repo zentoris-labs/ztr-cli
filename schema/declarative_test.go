@@ -884,7 +884,6 @@ func TestDeclarativeEmptyLedgerAheadOfTargetRefused(t *testing.T) {
 	if d.exists("zentoris.schema_migrations") {
 		t.Fatal("a refused adoption created the ledger")
 	}
-	// With a ledger, the same schema ahead of the target is a no-op (AheadOfTarget).
 }
 
 func TestDeclarativeEmptyMeansTheOwnedNamespaces(t *testing.T) {

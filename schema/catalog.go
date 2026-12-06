@@ -122,9 +122,6 @@ type TxBeginner interface {
 // Not covered: column order of tables (a view defined with SELECT * records the column
 // order of its tables at creation, so its definition still depends on it), data, sequence
 // values and storage options.
-//
-// The hash is a SHA-256 over the canonical rows of each category, each row's fields
-// length-prefixed, rows sorted byte-wise.
 func HashCatalog(ctx context.Context, db TxBeginner, namespaces []string) (CatalogHash, error) {
 	cat, err := readStableCatalog(ctx, db, namespaces)
 	if err != nil {
@@ -215,7 +212,7 @@ func readStableCatalog(ctx context.Context, db TxBeginner, namespaces []string) 
 // readUntilStable calls read until two reads in a row hash alike, at most
 // catalogReadAttempts times, and returns unstable when they never do. A failed read is
 // retried unless the context ended, the server is unsupported or a lock outlasted its
-// retries; when every read failed, the last error is returned.
+// retries; when the last read failed, its error is returned.
 func readUntilStable(ctx context.Context, read func() (*catalog, error), unstable error) (*catalog, error) {
 	var lastErr error
 	var prev *catalog
