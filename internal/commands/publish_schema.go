@@ -133,8 +133,8 @@ func (w schemaWait) readFailed(err error) error {
 
 // readOutcome sorts the error of one read: nil and a retry pause when the read may be tried again
 // (the network, a 5xx, a 429), else the error the wait ends with. parent is the command's context,
-// which a signal cancels; ctx is the wait's, which also carries its deadline.
-// lastErr is the failure of the read before this one, when it failed too.
+// which a signal cancels; ctx is the wait's, which also carries its deadline. lastErr is the
+// failure of the read before this one, when it failed too.
 func (w schemaWait) readOutcome(parent, ctx context.Context, err, lastErr error) (time.Duration, error) {
 	if parent.Err() != nil {
 		return 0, w.interrupted()

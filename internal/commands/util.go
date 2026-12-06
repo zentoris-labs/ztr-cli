@@ -45,15 +45,14 @@ func flagError(c *cobra.Command, err error) error {
 }
 
 // flagNamePattern is the shape of a flag name an error may repeat: lower-case words of
-// letters and digits joined by single dashes, at most 40 characters.
+// letters and digits joined by single dashes. flagError also caps its length at 40.
 var flagNamePattern = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
 
-// pathError reports a failure to read the path given in flag (for example "--file")
-// without quoting the path: a value meant for another flag, a database URL say, may have
-// been swapped in. It names the flag and the kind of failure; a file found inside a
-// directory given in flag is named by its base name only. Errors that are not about a
-// path pass unchanged.
-func pathError(flag, value string, err error) error {
+// dirError reports a failure to read the --dir path without quoting it: a value meant for
+// another flag, a database URL say, may have been swapped in. It names the kind of
+// failure; a file found inside the directory is named by its base name only. Errors that
+// are not about a path pass unchanged.
+func dirError(value string, err error) error {
 	var pe *fs.PathError
 	if !errors.As(err, &pe) {
 		return err
@@ -70,9 +69,9 @@ func pathError(flag, value string, err error) error {
 		kind = "is a directory"
 	}
 	if pe.Path != value && filepath.Dir(pe.Path) == filepath.Clean(value) {
-		return fmt.Errorf("%s: %s: %s", flag, filepath.Base(pe.Path), kind)
+		return fmt.Errorf("--dir: %s: %s", filepath.Base(pe.Path), kind)
 	}
-	return fmt.Errorf("%s: %s", flag, kind)
+	return fmt.Errorf("--dir: %s", kind)
 }
 
 // parseKV turns []{"KEY=VALUE"} into a map, erroring on malformed entries.

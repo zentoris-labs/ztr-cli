@@ -29,11 +29,9 @@ func readMigrationDir(dir string) (map[string][]byte, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("--dir is required")
 	}
-	// No error quotes --dir: a value meant for another flag, a database URL with its
-	// password say, may have been swapped in.
 	files, err := schema.ReadDir(dir)
 	if err != nil {
-		return nil, pathError("--dir", dir, err)
+		return nil, dirError(dir, err)
 	}
 	if len(files) == 0 {
 		return nil, errors.New("--dir holds no *.sql migration files")

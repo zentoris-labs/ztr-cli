@@ -263,13 +263,13 @@ func TestPathValuesAreNeverPrinted(t *testing.T) {
 }
 
 // A file inside --dir that cannot be read is named by its base name only.
-func TestPathErrorNamesAFileInsideByBaseName(t *testing.T) {
-	err := pathError("--dir", "/a/b", &fs.PathError{Op: "open", Path: "/a/b/0001_x.sql", Err: fs.ErrPermission})
+func TestDirErrorNamesAFileInsideByBaseName(t *testing.T) {
+	err := dirError("/a/b", &fs.PathError{Op: "open", Path: "/a/b/0001_x.sql", Err: fs.ErrPermission})
 	if err.Error() != "--dir: 0001_x.sql: permission denied" {
 		t.Fatalf("err = %v", err)
 	}
 	other := errors.New("schema: read migrations: \"0001.SQL\": bad name")
-	if pathError("--dir", "/a/b", other) != other {
+	if dirError("/a/b", other) != other {
 		t.Fatal("an error that is not about a path changed")
 	}
 }
