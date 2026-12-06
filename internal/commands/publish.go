@@ -119,12 +119,7 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 				return nil
 			}
 
-			// A signal while publish waits for the schema compile still prints the published
-			// version; once the first one has landed the handler is dropped, so a second one
-			// kills the process.
-			ctx, stop := signal.NotifyContext(c.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			go func() { <-ctx.Done(); stop() }()
+			ctx := c.Context()
 			progress := c.ErrOrStderr()
 
 			for _, source := range inlined {
@@ -176,6 +171,12 @@ func newServicePublishCmd(d *deps) *cobra.Command {
 			if out.SchemaStatus == "" {
 				return render(c, result)
 			}
+			// A signal while publish waits for the schema compile still prints the published
+			// version; once the first one has landed the handler is dropped, so a second one
+			// kills the process.
+			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			go func() { <-ctx.Done(); stop() }()
 			wait := schemaWait{d: d, progress: progress, serviceID: serviceID, versionID: out.ID, postStatus: out.SchemaStatus}
 			compiled, err := wait.wait(ctx)
 			switch {
