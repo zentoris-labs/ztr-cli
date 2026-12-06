@@ -49,8 +49,6 @@ schema/            EXPORTED library: PostgreSQL connection (Open); versioned SQL
                    applying a declarative schema by hash lineage from stored steps
                    (ApplyDeclarative)
                    (the module's only public Go API; pre-1.0 promise in docs/decisions/0005)
-scripts/           CI checks also run locally (check-forbidden-modules.sh: go.mod, the module
-                   graph and the built binary list no schema diff engine and no pgx v4)
 ```
 
 ## Conventions

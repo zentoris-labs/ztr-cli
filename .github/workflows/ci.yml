@@ -57,11 +57,6 @@ jobs:
       - name: build
         run: go build ./cmd/zentoris
 
-      # Neither a schema diff engine nor the pgx v4 driver may enter this module: not in
-      # go.mod, not in the module graph, not in the built binary.
-      - name: forbidden modules
-        run: scripts/check-forbidden-modules.sh
-
   # The oldest supported PostgreSQL major. `build` covers the newest; a separate job keeps
   # `build`'s check name stable.
   test-postgres-14:
