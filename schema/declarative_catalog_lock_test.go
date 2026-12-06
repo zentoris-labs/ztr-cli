@@ -97,12 +97,12 @@ func (d *testDB) releaseAfterLockWaits(table string, timeouts *atomic.Int32, n i
 func TestDeclarativeCatalogReadWaitsOutLock(t *testing.T) {
 	in := viewLineage(t)
 	for _, tc := range []struct {
-		name, read, file   string
+		name, read         string
 		afterPlan, cleanup bool
 	}{
-		{"plan", "the catalog read of the plan", "", false, false},
-		{"before step", "the catalog read before step v2", "v2", true, false},
-		{"after cleanup", "the catalog read after the cleanup", "", true, true},
+		{"plan", "the catalog read of the plan", false, false},
+		{"before step", "the catalog read before step v2", true, false},
+		{"after cleanup", "the catalog read after the cleanup", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := viewDB(t, in)
@@ -232,14 +232,13 @@ func TestDeclarativeCatalogStableBetweenLocks(t *testing.T) {
 	d := viewDB(t, in)
 	var mu sync.Mutex
 	var release func()
-	reads, timeouts := 0, 0
+	timeouts := 0
 	in.hooks = fastHooks()
 	in.hooks.maxAttempts = 20
 	// Every read that got through is followed by a lock the next read times out on.
 	in.hooks.afterCatalogRead = func() {
 		mu.Lock()
 		defer mu.Unlock()
-		reads++
 		release = d.holdLock("public.base")
 	}
 	in.hooks.onLockTimeout = func(string, int) {

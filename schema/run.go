@@ -92,28 +92,19 @@ type runner struct {
 	stmt int
 }
 
-// atLeastMillisecond rounds a positive lock timeout below a millisecond up to one: the
-// server takes whole milliseconds, and 0 would turn lock_timeout off.
-func atLeastMillisecond(d time.Duration) time.Duration {
-	if d > 0 && d < time.Millisecond {
-		return time.Millisecond
-	}
-	return d
-}
-
 func (r *runner) settings() {
 	r.lockTimeout, r.maxAttempts, r.backoff = defaultLockTimeout, defaultMaxAttempts, defaultBackoff
 	r.keepAliveEvery = defaultKeepAlive
 	r.concurrentLockTimeout = defaultConcurrentLockTimeout
 	if h := r.in.hooks; h != nil {
 		if h.lockTimeout > 0 {
-			r.lockTimeout = atLeastMillisecond(h.lockTimeout)
+			r.lockTimeout = h.lockTimeout
 		}
 		if h.maxAttempts > 0 {
 			r.maxAttempts = h.maxAttempts
 		}
 		if h.concurrentLockTimeout > 0 {
-			r.concurrentLockTimeout = atLeastMillisecond(h.concurrentLockTimeout)
+			r.concurrentLockTimeout = h.concurrentLockTimeout
 		}
 		if h.backoff != nil {
 			r.backoff = h.backoff

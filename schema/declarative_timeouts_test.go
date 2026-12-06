@@ -394,7 +394,6 @@ func TestDeclarativeConcurrentBuildOutwaitsAnUnrelatedSnapshot(t *testing.T) {
 	index := "CREATE INDEX CONCURRENTLY orders_note ON public.orders (note)"
 	in := timedLineage(t, f, []string{index}, DeclarativeStatement{SQL: index, LockTimeoutMs: 200})
 	in.hooks = fastHooks() // the run's lock_timeout is 200ms, the statement's own too
-	in.hooks.concurrentLockTimeout = 30 * time.Second
 	hold := 10 * in.hooks.lockTimeout
 	ended := d.holdSnapshot(hold)
 	start := time.Now()
@@ -410,8 +409,8 @@ func TestDeclarativeConcurrentBuildOutwaitsAnUnrelatedSnapshot(t *testing.T) {
 		t.Fatalf("the run took %s; it cannot finish before the reader ends after %s", took, hold)
 	}
 	wantEqual(t, "retries", r.res.Steps[0].Retries, 0)
-	if !strings.Contains(r.log, "statement 1 is still running after") {
-		t.Fatalf("log does not report the long wait:\n%s", r.log)
+	if !strings.Contains(r.log, "statement 1 is still running after") || !strings.Contains(r.log, "up to 10m0s per wait") {
+		t.Fatalf("log does not report the long wait under the 10-minute default:\n%s", r.log)
 	}
 }
 

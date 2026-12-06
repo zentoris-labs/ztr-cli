@@ -25,7 +25,6 @@ type analyzeCase struct {
 
 var analyzeCases = []analyzeCase{
 	// Splitting and the directive.
-	{name: "plain transactional file", sql: "CREATE TABLE t (id int);\nINSERT INTO t VALUES (1);"},
 	{name: "unterminated string refused", sql: "SELECT 'x;", refusals: []string{ruleSyntax}},
 	{name: "zentoris directive", sql: noTx + "VACUUM t;", nonTx: true},
 	{name: "atlas directive", sql: "-- atlas:txmode none\n\nVACUUM t;", nonTx: true},

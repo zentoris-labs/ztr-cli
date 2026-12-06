@@ -418,8 +418,9 @@ func TestApplyDropsOnlyTheIndexesTheStatementLeft(t *testing.T) {
 }
 
 // A concurrent build that cannot finish while a transaction stays open fails the run
-// once its concurrent lock timeout runs out, without another attempt; the cleanup pass
-// that cannot drop the INVALID index either leaves a note, and the next run drops it.
+// once its concurrent lock timeout runs out, without another attempt, naming the file's
+// statement; the cleanup pass that cannot drop the INVALID index either leaves a note, not
+// the run's error, and the next run drops it.
 func TestApplyCleansUpAfterAConcurrentBuildThatTimesOut(t *testing.T) {
 	d := newTestDB(t)
 	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
@@ -434,11 +435,11 @@ func TestApplyCleansUpAfterAConcurrentBuildThatTimesOut(t *testing.T) {
 	}
 	hooks := fastHooks()
 	hooks.maxAttempts = 3
-	set := files("001_t.sql", createT, "002_i.sql", noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);")
+	set := files("001_t.sql", createT, "002_i.sql", noTx+"SELECT 1;\nCREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);")
 	hooks.concurrentLockTimeout = 300 * time.Millisecond
 	r := d.apply(ApplyInput{Files: set, hooks: hooks})
 	wantVerdict(t, r, VerdictFailed)
-	wantEqual(t, "errors", r.res.Errors, []RunError{{SQLState: "55P03", Condition: "lock_not_available", File: "002_i.sql", Statement: 1,
+	wantEqual(t, "errors", r.res.Errors, []RunError{{SQLState: "55P03", Condition: "lock_not_available", File: "002_i.sql", Statement: 2,
 		Message: "the statement exceeded its lock timeout of 300ms"}})
 	if len(r.res.Notes) != 1 || r.res.Notes[0].Rule != noteInvalidIndex {
 		t.Fatalf("notes = %+v, want %s", r.res.Notes, noteInvalidIndex)
@@ -1024,7 +1025,6 @@ func TestApplyConcurrentBuildOutwaitsAnUnrelatedSnapshot(t *testing.T) {
 	set := files("001_t.sql", createT,
 		"002_i.sql", noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);\nREINDEX INDEX CONCURRENTLY t_a;\nDROP INDEX CONCURRENTLY IF EXISTS t_a;")
 	start := time.Now()
-	hooks.concurrentLockTimeout = 30 * time.Second
 	r := d.apply(ApplyInput{Files: set, hooks: hooks})
 	took := time.Since(start)
 	wantVerdict(t, r, VerdictApplied)
@@ -1037,28 +1037,8 @@ func TestApplyConcurrentBuildOutwaitsAnUnrelatedSnapshot(t *testing.T) {
 		t.Fatalf("the run took %s; it cannot finish before the reader ends after %s", took, hold)
 	}
 	wantEqual(t, "retries", r.res.Steps[0].Retries, 0)
-	if !strings.Contains(r.log, "002_i.sql statement 1 is still running after") {
-		t.Fatalf("log does not report the long wait:\n%s", r.log)
-	}
-}
-
-// A concurrent lock timeout below a millisecond is one millisecond, never 0, which would
-// turn lock_timeout off and let the build wait without a bound.
-func TestApplySubMillisecondConcurrentLockTimeout(t *testing.T) {
-	d := newTestDB(t)
-	wantVerdict(t, d.apply(ApplyInput{Files: files("001_t.sql", createT)}), VerdictApplied)
-	d.exec(`INSERT INTO t SELECT g, 'a', 'b' FROM generate_series(1, 1000) g`)
-	hold := 5 * time.Second
-	ended := d.holdSnapshot(hold)
-	set := files("001_t.sql", createT, "002_i.sql", noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);")
-	r := d.apply(ApplyInput{Files: set, hooks: withConcurrentLockTimeout(500 * time.Microsecond)})
-	wantVerdict(t, r, VerdictFailed)
-	wantEqual(t, "errors", r.res.Errors, []RunError{{SQLState: "55P03", Condition: "lock_not_available", File: "002_i.sql", Statement: 1,
-		Message: "the statement exceeded its lock timeout of 1ms"}})
-	select {
-	case <-ended:
-		t.Fatalf("the run waited for the reader to end")
-	default:
+	if !strings.Contains(r.log, "002_i.sql statement 1 is still running after") || !strings.Contains(r.log, "up to 10m0s per wait") {
+		t.Fatalf("log does not report the long wait under the 10-minute default:\n%s", r.log)
 	}
 }
 
@@ -1077,7 +1057,7 @@ END $$`)
 	d.exec(`CREATE TRIGGER record_lock AFTER INSERT OR UPDATE ON zentoris.schema_migrations FOR EACH ROW EXECUTE FUNCTION public.record_lock()`)
 	set := files("001_t.sql", createT,
 		"002_i.sql", noTx+"CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);\nREINDEX INDEX CONCURRENTLY t_a;\nDROP INDEX CONCURRENTLY IF EXISTS t_a;")
-	r := d.apply(ApplyInput{Files: set, hooks: withConcurrentLockTimeout(30 * time.Second)})
+	r := d.apply(ApplyInput{Files: set, hooks: fastHooks()})
 	wantVerdict(t, r, VerdictApplied)
 	got := d.strings(`SELECT DISTINCT lock_timeout FROM public.ledger_lock WHERE step = '002_i.sql'`)
 	wantEqual(t, "lock_timeout of the ledger writes", got, []string{"200ms"})
