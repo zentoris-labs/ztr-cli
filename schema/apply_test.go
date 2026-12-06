@@ -599,8 +599,6 @@ func TestApplyRejectsBadInput(t *testing.T) {
 		{"bad table", ApplyInput{Files: ok, Approval: ApproveAll, Adopt: &Adoption{Tool: "dbup", Table: `public."j"; DROP`}}, "<schema>.<table>"},
 		{"baseline not in set", ApplyInput{Files: ok, Approval: ApproveAll, Baseline: "002_x.sql"}, "baseline must name"},
 		{"bad run id", ApplyInput{Files: ok, Approval: ApproveAll, RunID: "a b"}, "run id"},
-		{"negative concurrent lock timeout", ApplyInput{Files: ok, Approval: ApproveAll, ConcurrentLockTimeout: -time.Second}, "concurrent lock timeout"},
-		{"concurrent lock timeout too long", ApplyInput{Files: ok, Approval: ApproveAll, ConcurrentLockTimeout: 1 << 31 * time.Millisecond}, "concurrent lock timeout"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

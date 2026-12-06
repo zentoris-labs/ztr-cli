@@ -233,7 +233,7 @@ func TestApplyBlockedConcurrentBuildReportsTheFileStatement(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := d.apply(ApplyInput{Files: files("001_t.sql", createT, "002_i.sql", noTx+"SELECT 1;\nCREATE INDEX CONCURRENTLY IF NOT EXISTS t_a ON t (a);"),
-		ConcurrentLockTimeout: 300 * time.Millisecond})
+		hooks: &applyHooks{concurrentLockTimeout: 300 * time.Millisecond}})
 	wantVerdict(t, r, VerdictFailed)
 	e := r.res.Errors[0]
 	if len(r.res.Errors) != 1 || e.File != "002_i.sql" || e.Statement != 2 || e.SQLState != "55P03" || e.Message != "the statement exceeded its lock timeout of 300ms" {

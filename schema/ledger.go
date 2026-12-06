@@ -449,9 +449,8 @@ func (r *runner) dropLeftovers(ctx context.Context, file string, k int, lo lefto
 	return nil
 }
 
-// dropIndex drops one index concurrently, under the run's concurrent lock timeout (see
-// ApplyInput.ConcurrentLockTimeout), and sets the run's lock timeout again after it;
-// qualified is already quoted.
+// dropIndex drops one index concurrently, under the run's concurrent lock timeout, and
+// sets the run's lock timeout again after it; qualified is already quoted.
 func (r *runner) dropIndex(ctx context.Context, qualified string) error {
 	lockMs := r.concurrentLockTimeout.Milliseconds()
 	if err := r.setTimeouts(ctx, false, lockMs, 0); err != nil {

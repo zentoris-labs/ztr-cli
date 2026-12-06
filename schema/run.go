@@ -104,13 +104,16 @@ func atLeastMillisecond(d time.Duration) time.Duration {
 func (r *runner) settings() {
 	r.lockTimeout, r.maxAttempts, r.backoff = defaultLockTimeout, defaultMaxAttempts, defaultBackoff
 	r.keepAliveEvery = defaultKeepAlive
-	r.concurrentLockTimeout = atLeastMillisecond(cmp.Or(r.in.ConcurrentLockTimeout, defaultConcurrentLockTimeout))
+	r.concurrentLockTimeout = defaultConcurrentLockTimeout
 	if h := r.in.hooks; h != nil {
 		if h.lockTimeout > 0 {
 			r.lockTimeout = atLeastMillisecond(h.lockTimeout)
 		}
 		if h.maxAttempts > 0 {
 			r.maxAttempts = h.maxAttempts
+		}
+		if h.concurrentLockTimeout > 0 {
+			r.concurrentLockTimeout = atLeastMillisecond(h.concurrentLockTimeout)
 		}
 		if h.backoff != nil {
 			r.backoff = h.backoff
@@ -165,9 +168,6 @@ func (r *runner) validateRun() ([]RunError, bool) {
 	case ApproveAll, ApproveAdditiveOnly, ApproveNone:
 	default:
 		errs = append(errs, RunError{Message: "the approval rule must be all, additive-only or none"})
-	}
-	if d := in.ConcurrentLockTimeout; d < 0 || d > maxConcurrentLockTimeout {
-		errs = append(errs, RunError{Message: fmt.Sprintf("the concurrent lock timeout must be 0 to %dms", maxConcurrentLockTimeout.Milliseconds())})
 	}
 	return errs, true
 }

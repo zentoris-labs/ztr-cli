@@ -562,8 +562,6 @@ func TestDeclarativeInputRefusals(t *testing.T) {
 		{"unknown target", func(in *DeclarativeInput) { in.Target = "v9" }, "the target must be a version"},
 		{"bad ref", func(in *DeclarativeInput) { in.Versions[3].Ref = "bad ref" }, "refs are not valid"},
 		{"duplicate ref", func(in *DeclarativeInput) { in.Versions[3].Ref = "v2" }, "lists version v2 twice"},
-		{"negative concurrent lock timeout", func(in *DeclarativeInput) { in.ConcurrentLockTimeout = -time.Second }, "concurrent lock timeout"},
-		{"concurrent lock timeout over the server's", func(in *DeclarativeInput) { in.ConcurrentLockTimeout = maxConcurrentLockTimeout + time.Millisecond }, "concurrent lock timeout"},
 		{"bad digest", func(in *DeclarativeInput) { in.Versions[0].Hash.Digest = "sha256:xyz" }, "hashes are not"},
 		{"cycle", func(in *DeclarativeInput) { in.Versions[0].Parent = "v3" }, "form a cycle"},
 		{"two statements in one entry", func(in *DeclarativeInput) { in.Versions[2].Step = stmts([]string{"SELECT 1; SELECT 2"}) }, "statement 1 must hold exactly one"},

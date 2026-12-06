@@ -204,7 +204,7 @@ func TestDeclarativeRunsAloneStatementHonoursItsLimits(t *testing.T) {
 		in.hooks.maxAttempts = 1
 		// Bounds the cleanup drop of the INVALID index a failed build leaves while the
 		// blocker still holds its transaction open.
-		in.ConcurrentLockTimeout = time.Second
+		in.hooks.concurrentLockTimeout = time.Second
 		return in
 	}
 
@@ -394,7 +394,7 @@ func TestDeclarativeConcurrentBuildOutwaitsAnUnrelatedSnapshot(t *testing.T) {
 	index := "CREATE INDEX CONCURRENTLY orders_note ON public.orders (note)"
 	in := timedLineage(t, f, []string{index}, DeclarativeStatement{SQL: index, LockTimeoutMs: 200})
 	in.hooks = fastHooks() // the run's lock_timeout is 200ms, the statement's own too
-	in.ConcurrentLockTimeout = 30 * time.Second
+	in.hooks.concurrentLockTimeout = 30 * time.Second
 	hold := 10 * in.hooks.lockTimeout
 	ended := d.holdSnapshot(hold)
 	start := time.Now()
@@ -415,7 +415,7 @@ func TestDeclarativeConcurrentBuildOutwaitsAnUnrelatedSnapshot(t *testing.T) {
 	}
 }
 
-// DeclarativeInput.ConcurrentLockTimeout bounds each wait of a concurrent index
+// The concurrent lock timeout bounds each wait of a concurrent index
 // statement: one that runs out fails the statement without another attempt.
 func TestDeclarativeConcurrentLockTimeout(t *testing.T) {
 	f := fixture(t)
@@ -425,7 +425,7 @@ func TestDeclarativeConcurrentLockTimeout(t *testing.T) {
 	index := "CREATE INDEX CONCURRENTLY orders_note ON public.orders (note)"
 	in := timedLineage(t, f, []string{index}, DeclarativeStatement{SQL: index, LockTimeoutMs: 200})
 	in.hooks = fastHooks()
-	in.ConcurrentLockTimeout = 500 * time.Millisecond
+	in.hooks.concurrentLockTimeout = 500 * time.Millisecond
 	d.holdSnapshot(30 * time.Second)
 	r := d.declare(in)
 	wantVerdict(t, r, VerdictFailed)
