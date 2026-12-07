@@ -1,0 +1,63 @@
+{
+  "format": 1,
+  "type": "versioned",
+  "accepted": true,
+  "files": [
+    {
+      "name": "001_init.sql",
+      "checksum": "sha256:6c35aa9da88bf6eb4d0d93fe88fffbde959f2782cf31718f135c05b3b391780d",
+      "new": false,
+      "transactional": true,
+      "statements": 1,
+      "refused": false,
+      "destructive": false,
+      "refusals": [],
+      "destructiveChanges": [],
+      "hazards": [],
+      "lint": []
+    },
+    {
+      "name": "002_accounts_email.sql",
+      "checksum": "sha256:da97d302144814b309509919a07cb98f8a41992ca04bca1f474478101def9083",
+      "new": false,
+      "transactional": false,
+      "statements": 1,
+      "refused": false,
+      "destructive": false,
+      "refusals": [],
+      "destructiveChanges": [],
+      "hazards": [],
+      "lint": [
+        {
+          "rule": "not-rerunnable",
+          "statement": 1,
+          "line": 3,
+          "message": "a failed CREATE INDEX CONCURRENTLY leaves an INVALID index behind, which IF NOT EXISTS then skips; drop it first with DROP INDEX CONCURRENTLY IF EXISTS; in a txmode none file a statement runs again when the file is retried after a failure"
+        }
+      ]
+    },
+    {
+      "name": "003_touch.sql",
+      "checksum": "sha256:b35a281c9a811e15356f56a4b36f45425cfc7e2d413b90a5bdd68866653c3948",
+      "new": true,
+      "transactional": true,
+      "statements": 3,
+      "refused": false,
+      "destructive": false,
+      "refusals": [],
+      "destructiveChanges": [],
+      "hazards": [
+        {
+          "rule": "set-not-null-scan",
+          "statement": 3,
+          "line": 9,
+          "message": "SET NOT NULL scans the whole table under an exclusive lock"
+        }
+      ],
+      "lint": []
+    }
+  ],
+  "refusals": [],
+  "lint": [],
+  "omittedFindings": 0
+}

@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zentoris-labs/ztr-cli/internal/auth"
 	"github.com/zentoris-labs/ztr-cli/internal/config"
@@ -161,5 +163,69 @@ func TestParseProblem(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A request body carries SQL and other text as written: no <-style escaping of <, > and &.
+func TestDoSendsTextUnescaped(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = string(b)
+	}))
+	defer srv.Close()
+
+	c := New(&config.Config{APIBase: srv.URL}, tokenResolver("fake-token"), "test")
+	body := map[string]string{"sql": "SELECT 1 WHERE a < b AND c > d -- & more"}
+	if err := c.Do(context.Background(), http.MethodPost, "/x", body, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, `"SELECT 1 WHERE a < b AND c > d -- & more"`) {
+		t.Errorf("body %q, want the text unescaped", got)
+	}
+}
+
+// A 413 names the cause rather than leaving the user with a bare status.
+func TestDoExplainsATooLargeRequest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}))
+	defer srv.Close()
+
+	c := New(&config.Config{APIBase: srv.URL}, tokenResolver("fake-token"), "test")
+	err := c.Do(context.Background(), http.MethodPost, "/x", map[string]string{"a": "b"}, "", nil)
+	if err == nil || !strings.Contains(err.Error(), "413") || !strings.Contains(err.Error(), "larger than the platform accepts") {
+		t.Fatalf("err = %v, want a 413 that says the request is too large", err)
+	}
+}
+
+// An error status is typed, so a caller can react to one status without matching the text.
+func TestDoErrorCarriesStatus(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusRequestEntityTooLarge} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			io.WriteString(w, `{"title":"No"}`)
+		}))
+		c := New(&config.Config{APIBase: srv.URL}, tokenResolver("fake-token"), "test")
+		err := c.Do(context.Background(), http.MethodGet, "/x", nil, "", nil)
+		srv.Close()
+		var apiErr *Error
+		if !errors.As(err, &apiErr) || apiErr.Status != status {
+			t.Errorf("status %d: err = %v, want an *Error carrying the status", status, err)
+		}
+	}
+}
+
+func TestDoErrorCarriesRetryAfter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	c := New(&config.Config{APIBase: srv.URL}, tokenResolver("fake-token"), "test")
+	var apiErr *Error
+	if err := c.Do(context.Background(), http.MethodGet, "/x", nil, "", nil); !errors.As(err, &apiErr) ||
+		apiErr.RetryAfter != 7*time.Second {
+		t.Fatalf("err = %v, want an *Error asking for 7s", err)
 	}
 }
