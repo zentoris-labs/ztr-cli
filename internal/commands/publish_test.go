@@ -13,11 +13,10 @@ import (
 // definitionFixture is one service with one templated image, which is the whole shape publish
 // handles: read the file, resolve the image, POST the version.
 const definitionFixture = `{
-  "services": [
-    {"name": "leaf", "definition": {"components": [
-      {"id": "api", "variants": [{"type": "container", "image": "ghcr.io/o/leaf:${commit}"}]}
-    ]}}
-  ]
+  "name": "leaf",
+  "definition": {"components": [
+    {"id": "api", "variants": [{"type": "container", "image": "ghcr.io/o/leaf:${commit}"}]}
+  ]}
 }`
 
 func writeFixture(t *testing.T, name, content string) string {
@@ -108,9 +107,9 @@ func TestServicePublishLeavesPlaceholdersAlone(t *testing.T) {
 		}
 		io.WriteString(w, `{"digest":"sha256:aa"}`)
 	})
-	file := writeFixture(t, "app.json", `{"services":[{"name":"app","definition":{"components":[
+	file := writeFixture(t, "app.json", `{"name":"app","definition":{"components":[
 		{"id":"api","variants":[{"type":"container","image":"repo@sha256:bb","env":{"URL":"${auth_base_url}"}}]}
-	]}}]}`)
+	]}}`)
 	if _, err := run1(t, newServicePublishCmd(d), "-f", file, "--service-id", "svc_1"); err != nil {
 		t.Fatal(err)
 	}
@@ -138,9 +137,11 @@ func TestServicePublishDryRunWritesNothing(t *testing.T) {
 
 func TestServicePublishRejectsABadFile(t *testing.T) {
 	cases := map[string]struct{ content, want string }{
-		"empty":    {`{"services":[]}`, "no services"},
-		"two":      {`{"services":[{"name":"a","definition":{}},{"name":"b","definition":{}}]}`, "has 2"},
-		"not json": {`{`, "parse definition file"},
+		"nameless":       {`{"definition":{}}`, "has no name"},
+		"definitionless": {`{"name":"a"}`, "has no definition"},
+		"not json":       {`{`, "parse definition file"},
+		"not an object":  {`[]`, "parse definition file"},
+		"old envelope":   {`{"services":[{"name":"a","definition":{}}]}`, "removed `services` envelope"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -166,10 +167,10 @@ func TestServicePublishInlinesOpenTofuFilesFromDisk(t *testing.T) {
 
 	home := t.TempDir()
 	file := filepath.Join(home, "leaf.json")
-	if err := os.WriteFile(file, []byte(`{"services":[{"name":"leaf","definition":{"components":[
+	if err := os.WriteFile(file, []byte(`{"name":"leaf","definition":{"components":[
 	  {"id":"federation","variants":[{"type":"managed","tool":{"type":"opentofu",
 	    "source":{"type":"inline","dir":"federation"}}}]}
-	]}}]}`), 0o600); err != nil {
+	]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(filepath.Join(home, "federation"), 0o755); err != nil {
@@ -197,6 +198,86 @@ func TestServicePublishInlinesOpenTofuFilesFromDisk(t *testing.T) {
 	}
 }
 
+// A database component's schema names its migrations by directory, which may climb out of the
+// definition's folder within the git work tree. Publish sends the .sql contents as schema.files,
+// never the local path, and leaves the schema's other fields as written.
+func TestServicePublishExpandsSchemaDir(t *testing.T) {
+	var publishBody []byte
+	d, _ := apiDeps(t, func(w http.ResponseWriter, r *http.Request) {
+		publishBody, _ = io.ReadAll(r.Body)
+		io.WriteString(w, `{"id":"ver-1","track":"v1","versionNumber":1}`)
+	})
+
+	repo := t.TempDir()
+	migrations := filepath.Join(repo, "services", "leaf", "db", "migrations")
+	for _, dir := range []string{filepath.Join(repo, ".git"), filepath.Join(repo, "infra"), migrations} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string]string{
+		"0001_init.sql": "CREATE TABLE t (id int);\n",
+		"0002_more.sql": "ALTER TABLE t ADD COLUMN n text;\n",
+		"README.md":     "skipped",
+	} {
+		if err := os.WriteFile(filepath.Join(migrations, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(repo, "infra", "leaf.json")
+	if err := os.WriteFile(file, []byte(`{"name":"leaf","definition":{"components":[
+	  {"id":"db","kind":"database","schema":{"type":"versioned","dir":"../services/leaf/db/migrations",
+	    "adopt":{"tool":"dbup","table":"public.leaf_schemaversions"}},
+	   "variants":[{"type":"managed"}]}
+	]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+
+	_, progress, err := runSplit(t, newServicePublishCmd(d), "-f", file, "--service-id", "svc_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(progress, "inlined schema of db from ../services/leaf/db/migrations (2 files)") {
+		t.Errorf("progress %q does not name what it published", progress)
+	}
+
+	var body struct {
+		Declaration struct {
+			Components []struct {
+				Schema map[string]any `json:"schema"`
+			} `json:"components"`
+		} `json:"declaration"`
+	}
+	if err := json.Unmarshal(publishBody, &body); err != nil {
+		t.Fatalf("decode %s: %v", publishBody, err)
+	}
+	schema := body.Declaration.Components[0].Schema
+	if _, ok := schema["dir"]; ok {
+		t.Errorf("schema %v leaked a local path to the platform", schema)
+	}
+	files, _ := schema["files"].(map[string]any)
+	want := map[string]any{
+		"0001_init.sql": "CREATE TABLE t (id int);\n",
+		"0002_more.sql": "ALTER TABLE t ADD COLUMN n text;\n",
+	}
+	if len(files) != len(want) {
+		t.Fatalf("schema.files = %v, want %v", files, want)
+	}
+	for name, content := range want {
+		if files[name] != content {
+			t.Errorf("schema.files[%q] = %q, want %q", name, files[name], content)
+		}
+	}
+	if schema["type"] != "versioned" {
+		t.Errorf("schema.type = %v, want versioned", schema["type"])
+	}
+	adopt, _ := schema["adopt"].(map[string]any)
+	if adopt["tool"] != "dbup" || adopt["table"] != "public.leaf_schemaversions" {
+		t.Errorf("schema.adopt = %v, want it passed through untouched", schema["adopt"])
+	}
+}
+
 // The expansion happens before anything touches the network, so a dry run proves the local files
 // too - and a directory that cannot be published fails without a request being made.
 func TestServicePublishDryRunReportsInlinedFiles(t *testing.T) {
@@ -206,10 +287,10 @@ func TestServicePublishDryRunReportsInlinedFiles(t *testing.T) {
 
 	home := t.TempDir()
 	file := filepath.Join(home, "leaf.json")
-	if err := os.WriteFile(file, []byte(`{"services":[{"name":"leaf","definition":{"components":[
+	if err := os.WriteFile(file, []byte(`{"name":"leaf","definition":{"components":[
 	  {"id":"federation","variants":[{"type":"managed","tool":{"type":"opentofu",
 	    "source":{"type":"inline","dir":"missing"}}}]}
-	]}}]}`), 0o600); err != nil {
+	]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := run1(t, newServicePublishCmd(d), "-f", file, "--service-id", "svc_1", "--dry-run"); err == nil ||
@@ -264,9 +345,9 @@ func TestServicePublishStampsArchs(t *testing.T) {
 				}
 				io.WriteString(w, tc.resolved)
 			})
-			file := writeFixture(t, "app.json", `{"services":[{"name":"app","definition":{"components":[
+			file := writeFixture(t, "app.json", `{"name":"app","definition":{"components":[
 				{"id":"api","variants":[{"type":"container","image":"repo:tag"`+tc.fileArchs+`}]}
-			]}}]}`)
+			]}}`)
 			out, err := run1(t, newServicePublishCmd(d), "-f", file, "--service-id", "svc_1")
 			if err != nil {
 				t.Fatal(err)

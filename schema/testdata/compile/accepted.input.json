@@ -1,0 +1,11 @@
+{
+  "files": {
+    "001_init.sql": "-- Create the accounts table.\nCREATE TABLE accounts (\n  id bigint PRIMARY KEY,\n  email text NOT NULL\n);\n",
+    "002_accounts_email.sql": "-- zentoris:txmode none\n-- Built CONCURRENTLY so writes continue.\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS accounts_email ON accounts (email);\n",
+    "003_touch.sql": "CREATE OR REPLACE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $fn$\nBEGIN\n  NEW.updated_at := now(); -- a semicolon inside the body\n  RETURN NEW;\nEND\n$fn$;\n\nALTER TABLE accounts ADD COLUMN updated_at timestamptz;\nALTER TABLE accounts ALTER COLUMN updated_at SET NOT NULL;\n"
+  },
+  "parentFileDigests": {
+    "001_init.sql": "sha256:6c35aa9da88bf6eb4d0d93fe88fffbde959f2782cf31718f135c05b3b391780d",
+    "002_accounts_email.sql": "sha256:da97d302144814b309509919a07cb98f8a41992ca04bca1f474478101def9083"
+  }
+}
