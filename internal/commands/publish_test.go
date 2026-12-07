@@ -198,6 +198,86 @@ func TestServicePublishInlinesOpenTofuFilesFromDisk(t *testing.T) {
 	}
 }
 
+// A database component's schema names its migrations by directory, which may climb out of the
+// definition's folder within the git work tree. Publish sends the .sql contents as schema.files,
+// never the local path, and leaves the schema's other fields as written.
+func TestServicePublishExpandsSchemaDir(t *testing.T) {
+	var publishBody []byte
+	d, _ := apiDeps(t, func(w http.ResponseWriter, r *http.Request) {
+		publishBody, _ = io.ReadAll(r.Body)
+		io.WriteString(w, `{"id":"ver-1","track":"v1","versionNumber":1}`)
+	})
+
+	repo := t.TempDir()
+	migrations := filepath.Join(repo, "services", "leaf", "db", "migrations")
+	for _, dir := range []string{filepath.Join(repo, ".git"), filepath.Join(repo, "infra"), migrations} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string]string{
+		"0001_init.sql": "CREATE TABLE t (id int);\n",
+		"0002_more.sql": "ALTER TABLE t ADD COLUMN n text;\n",
+		"README.md":     "skipped",
+	} {
+		if err := os.WriteFile(filepath.Join(migrations, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(repo, "infra", "leaf.json")
+	if err := os.WriteFile(file, []byte(`{"name":"leaf","definition":{"components":[
+	  {"id":"db","kind":"database","schema":{"type":"versioned","dir":"../services/leaf/db/migrations",
+	    "adopt":{"tool":"dbup","table":"public.leaf_schemaversions"}},
+	   "variants":[{"type":"managed"}]}
+	]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+
+	_, progress, err := runSplit(t, newServicePublishCmd(d), "-f", file, "--service-id", "svc_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(progress, "inlined schema of db from ../services/leaf/db/migrations (2 files)") {
+		t.Errorf("progress %q does not name what it published", progress)
+	}
+
+	var body struct {
+		Declaration struct {
+			Components []struct {
+				Schema map[string]any `json:"schema"`
+			} `json:"components"`
+		} `json:"declaration"`
+	}
+	if err := json.Unmarshal(publishBody, &body); err != nil {
+		t.Fatalf("decode %s: %v", publishBody, err)
+	}
+	schema := body.Declaration.Components[0].Schema
+	if _, ok := schema["dir"]; ok {
+		t.Errorf("schema %v leaked a local path to the platform", schema)
+	}
+	files, _ := schema["files"].(map[string]any)
+	want := map[string]any{
+		"0001_init.sql": "CREATE TABLE t (id int);\n",
+		"0002_more.sql": "ALTER TABLE t ADD COLUMN n text;\n",
+	}
+	if len(files) != len(want) {
+		t.Fatalf("schema.files = %v, want %v", files, want)
+	}
+	for name, content := range want {
+		if files[name] != content {
+			t.Errorf("schema.files[%q] = %q, want %q", name, files[name], content)
+		}
+	}
+	if schema["type"] != "versioned" {
+		t.Errorf("schema.type = %v, want versioned", schema["type"])
+	}
+	adopt, _ := schema["adopt"].(map[string]any)
+	if adopt["tool"] != "dbup" || adopt["table"] != "public.leaf_schemaversions" {
+		t.Errorf("schema.adopt = %v, want it passed through untouched", schema["adopt"])
+	}
+}
+
 // The expansion happens before anything touches the network, so a dry run proves the local files
 // too - and a directory that cannot be published fails without a request being made.
 func TestServicePublishDryRunReportsInlinedFiles(t *testing.T) {
