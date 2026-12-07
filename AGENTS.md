@@ -39,8 +39,10 @@ internal/
   auth/            credential sources (token, login, client-credentials, federation),
                    PKCE + loopback, RFC 8628 device flow, keychain/file storage
   catalog/         parsing a committed service definition: shape and container images
-  commands/        cobra command tree (auth, service, version)
+  commands/        cobra command tree (auth, schema, service, version)
   config/          settings resolution (defaults < env < flags)
+schema/            EXPORTED library: migrations (lint, compile, apply) and declarative apply;
+                   pre-1.0 promise in docs/decisions/0005
 ```
 
 ## Conventions
@@ -67,7 +69,8 @@ internal/
   (e.g. a tunable retry interval) rather than reaching for globals in tests.
 - **Tests ship with the change.** Table-driven where it fits; a bug fix gets a regression
   test that fails before the fix. Network is faked with an in-process `httptest` server -
-  tests never reach a real endpoint.
+  tests never reach a real endpoint. The one exception, tests of the `schema` package and
+  command that need a PostgreSQL, follows `docs/decisions/0005`.
 
 ## Commit and PR style
 
