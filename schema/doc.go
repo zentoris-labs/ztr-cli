@@ -227,7 +227,9 @@
 // An error a caller may act on carries a "code": "step-mismatch" (CodeStepMismatch),
 // "no-createdb" (CodeNoCreateDB), "declared-failed" (CodeDeclaredFailed) or
 // "declared-missing" (CodeDeclaredMissing, whose "file" names the version to send
-// "declared" for), "not-owner-member" (CodeNotOwnerMember) or "setup-mismatch"
+// "declared" for), "not-owner-member" (CodeNotOwnerMember), "scratch-no-connect"
+// (CodeScratchNoConnect), "scratch-rejected" (CodeScratchRejected) or "setup-mismatch"
 // (CodeSetupMismatch), each with the verdict refused, besides "other-server"
-// (CodeOtherServer).
+// (CodeOtherServer). A declared statement that waits longer than the run's lock_timeout
+// on the scratch database fails the run without a code; running again may succeed.
 package schema

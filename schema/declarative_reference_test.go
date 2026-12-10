@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // scratchLeft lists the scratch databases of d's database that exist.
@@ -154,28 +156,129 @@ func TestDeclarativeNeedsCreateDBOnlyToVerify(t *testing.T) {
 func TestDeclarativeScratchDatabasesAreSweptByPrefix(t *testing.T) {
 	f := fixture(t)
 	d := newTestDB(t)
-	orphan := d.scratchPrefix() + "000000000000"
-	other := scratchPrefix + "4294967295_000000000000"
-	for _, name := range []string{orphan, other} {
-		if _, err := d.admin.Exec("CREATE DATABASE " + name); err != nil {
+	oid := strings.TrimSuffix(strings.TrimPrefix(d.scratchPrefix(), scratchPrefix), "_")
+	stranger := d.loginRole("")
+	orphan := d.scratchPrefix() + "0123456789ab"
+	kept := map[string]string{
+		scratchPrefix + "4294967295_000000000000":          "another database's",
+		"x" + d.scratchPrefix() + "000000000000":           "a name merely containing the prefix",
+		scratchPrefix + oid[:len(oid)-1] + "_000000000000": "a database with a shorter oid",
+		scratchPrefix + oid + "7_000000000000":             "a database with a longer oid",
+		d.scratchPrefix() + "00000000000":                  "a shorter suffix",
+		d.scratchPrefix() + "0000000000000":                "a longer suffix",
+		d.scratchPrefix() + "ABCDEF000000":                 "an uppercase suffix",
+		d.scratchPrefix() + "111111111111":                 "another owner's",
+	}
+	names := []string{orphan}
+	for name := range kept {
+		names = append(names, name)
+	}
+	t.Cleanup(func() {
+		for _, name := range names {
+			_, _ = d.admin.Exec("DROP DATABASE IF EXISTS " + quoteIdent(name))
+		}
+	})
+	for _, name := range names {
+		q := "CREATE DATABASE " + quoteIdent(name)
+		if kept[name] == "another owner's" {
+			q += " OWNER " + stranger
+		}
+		if _, err := d.admin.Exec(q); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Cleanup(func() {
-		for _, name := range []string{orphan, other} {
-			_, _ = d.admin.Exec("DROP DATABASE IF EXISTS " + name)
-		}
-	})
 	r := d.declare(f.input("v1"))
 	wantVerdict(t, r, VerdictApplied)
 	if !strings.Contains(r.log, "removed the scratch database "+orphan) {
 		t.Fatalf("log:\n%s", r.log)
 	}
-	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
-	var n int
-	if err := d.admin.QueryRow(`SELECT count(*) FROM pg_database WHERE datname = $1`, other).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("another database's scratch database: %d (%v)", n, err)
+	for name, what := range kept {
+		var n int
+		if err := d.admin.QueryRow(`SELECT count(*) FROM pg_database WHERE datname = $1`, name).Scan(&n); err != nil || n != 1 {
+			t.Errorf("%s database %s: %d (%v)", what, name, n, err)
+		}
 	}
+	if slices.Contains(d.scratchLeft(), orphan) {
+		t.Fatal("the orphan was kept")
+	}
+}
+
+func TestDeclarativeScratchDatabaseRefusesWhenItCannotBeReached(t *testing.T) {
+	testDatabaseURL(t)
+	f := fixture(t)
+
+	t.Run("CONNECT revoked", func(t *testing.T) {
+		d := newTestDB(t)
+		owner, app := ownedBy(t, d)
+		in := f.input("v1")
+		in.hooks = fastHooks()
+		in.hooks.afterScratchCreate = func(name string) {
+			d.exec("REVOKE CONNECT ON DATABASE " + name + " FROM PUBLIC, " + owner)
+		}
+		r := d.declareOn(d.openAs(app), in)
+		wantVerdict(t, r, VerdictRefused)
+		if e := r.res.Errors[0]; e.Code != CodeScratchNoConnect || e.SQLState != "42501" {
+			t.Fatalf("error = %+v", e)
+		}
+		if d.exists("public.orders") {
+			t.Fatal("a run that could not verify changed the database")
+		}
+		wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+	})
+
+	t.Run("rejected by the server", func(t *testing.T) {
+		d := newTestDB(t)
+		in := f.input("v1")
+		in.hooks = fastHooks()
+		in.hooks.connectScratch = func(context.Context, *pgconn.Config) (*pgconn.PgConn, error) {
+			return nil, &pgconn.PgError{Severity: "FATAL", Code: "28000", Message: "no pg_hba.conf entry"}
+		}
+		r := d.declare(in)
+		wantVerdict(t, r, VerdictRefused)
+		if e := r.res.Errors[0]; e.Code != CodeScratchRejected || e.SQLState != "28000" {
+			t.Fatalf("error = %+v", e)
+		}
+		wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+	})
+}
+
+func TestDeclarativeReplayRunsUnderTheRunsLockTimeout(t *testing.T) {
+	f := fixture(t)
+	d := newTestDB(t)
+	in := f.input("v1")
+	in.hooks = fastHooks()
+	var held *sql.Tx
+	in.hooks.afterScratchCreate = func(name string) {
+		u, err := neturl.Parse(testDatabaseURL(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.Path = "/" + name
+		db, err := sql.Open("pgx", u.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		// An open transaction that dropped public holds the lock a CREATE TABLE in public waits for.
+		if held, err = db.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := held.Exec("DROP SCHEMA public CASCADE"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := d.declare(in)
+	if held != nil {
+		_ = held.Rollback()
+	}
+	wantVerdict(t, r, VerdictFailed)
+	if e := r.res.Errors[0]; e.SQLState != "55P03" || e.Code == CodeDeclaredFailed || e.File != "declared:v1" {
+		t.Fatalf("error = %+v", e)
+	}
+	if d.exists("zentoris.schema_migrations") || d.exists("public.orders") {
+		t.Fatal("a run whose reference failed changed the database")
+	}
+	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
 }
 
 func TestDeclarativeDeclaredSchemaThatFailsRefuses(t *testing.T) {

@@ -28,11 +28,12 @@ target's hash before it applies anything, to adopt a database whose ledger is em
 
 2. **The reference is built on a scratch database of the same server.** Before the first
    statement of a run touches the database, the run creates a database named
-   `zentoris_scratch_<database OID>_<random>` from `template0` with the database's
-   encoding and locale, replays the version's declared schema statement by statement,
-   reads its catalog hash and drops it. A run first removes any scratch database of its
-   own database an earlier run left; the OID in the name keeps it away from other
-   databases' runs on the same server. The run's role needs `CREATEDB`. Nothing is built
+   `zentoris_scratch_<database OID>_<12 lowercase hex digits>` from `template0` with the
+   database's encoding and locale, replays the version's declared schema statement by
+   statement, reads its catalog hash and drops it. A run first removes any scratch
+   database of its own database an earlier run left: only a name of exactly that pattern,
+   owned by the database's owner as the run creates it; the OID in the name keeps it away
+   from other databases' runs on the same server. The run's role needs `CREATEDB`. Nothing is built
    when nothing is pending.
 
 3. **Each step commits only when it matches its reference.** The step runs in one
@@ -67,10 +68,14 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    check of the statement's text.
 
 7. **The result reports the catalog hash per version.** `Result.Recorded` lists each
-   version whose catalog hash the run found or recorded on the database. Three new
+   version whose catalog hash the run found or recorded on the database. New
    `RunError.Code` values, each with the verdict `refused`: `step-mismatch` (a step did not
-   produce its reference; a transactional step was rolled back), `no-createdb` and
-   `declared-failed` (a declared statement failed on the scratch database).
+   produce its reference; a transactional step was rolled back), `no-createdb`,
+   `not-owner-member`, `scratch-no-connect` (`CONNECT` on the scratch database is
+   denied), `scratch-rejected` (`pg_hba.conf` or authentication rejects the connection),
+   `declared-missing`, `declared-failed` (a declared statement failed on the scratch
+   database) and `setup-mismatch`. The replay runs under the run's `lock_timeout`; a
+   declared statement that waits longer fails the run, which may be run again.
 
 The input change, old and new:
 

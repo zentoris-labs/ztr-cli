@@ -50,6 +50,14 @@ const (
 	// server's setup, not the step, makes them differ. The verdict is refused and the step
 	// was not started; Result.Mismatch shows the rows that differ.
 	CodeSetupMismatch = "setup-mismatch"
+	// CodeScratchNoConnect: the run's role may not connect to the scratch database it
+	// created (CONNECT was revoked from PUBLIC on new databases). The verdict is refused
+	// and nothing was applied.
+	CodeScratchNoConnect = "scratch-no-connect"
+	// CodeScratchRejected: the server rejected the run's connection to the scratch
+	// database it created (pg_hba.conf or authentication). The verdict is refused and
+	// nothing was applied.
+	CodeScratchRejected = "scratch-rejected"
 )
 
 // RunError is one error of a migration run. It never carries text the database server

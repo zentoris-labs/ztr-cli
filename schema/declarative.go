@@ -252,11 +252,13 @@ type parsedStep struct {
 // statement, on a scratch database of the same server, created from template0 with the
 // database's encoding, locale and owner and its defaults for every role and the run's
 // role (ALTER DATABASE and ALTER ROLE ... IN DATABASE ... SET), named by a fixed prefix
-// and the database's OID, and reads its hash; the scratch database is dropped again, and
-// any an earlier run left is removed when the next run starts. A reference is built once
+// and the database's OID, and reads its hash under the run's lock_timeout; the scratch
+// database is dropped again, and any an earlier run left (a name of exactly that pattern
+// owned by the database's owner) is removed when the next run starts. A reference is built once
 // per declared text, and not at all when nothing is pending. The run's role needs
 // CREATEDB and membership in the database's owner for it; without them the run is
-// refused with CodeNoCreateDB or CodeNotOwnerMember, and a declared schema that fails on
+// refused with CodeNoCreateDB or CodeNotOwnerMember, a run the scratch database does not
+// admit with CodeScratchNoConnect or CodeScratchRejected, and a declared schema that fails on
 // the scratch database with CodeDeclaredFailed, all before anything was applied. Before a
 // step that cannot run in one transaction, the reference of its parent must have the
 // database's hash too; otherwise the server's setup, not the step, would make the step

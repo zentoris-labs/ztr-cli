@@ -1,9 +1,12 @@
 package schema
 
 import (
+	"context"
 	"io"
 	"regexp"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ResultFormat is the version of the apply Result's JSON shape. It changes only when a
@@ -110,6 +113,10 @@ type applyHooks struct {
 	// afterCatalogRead runs after each read of a declarative run's live catalog that
 	// did not fail, before it is compared with the read before.
 	afterCatalogRead func()
+	// afterScratchCreate runs after a scratch database was created, before the run
+	// connects to it; connectScratch replaces how the run connects to it.
+	afterScratchCreate func(name string)
+	connectScratch     func(ctx context.Context, cfg *pgconn.Config) (*pgconn.PgConn, error)
 }
 
 // defaultConcurrentLockTimeout bounds each lock wait of a concurrent index statement,

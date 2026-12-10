@@ -61,8 +61,11 @@ func (r *runner) sweepScratch(ctx context.Context) error {
 		return err
 	}
 	r.scratchPrefix = scratchPrefix + rows[0][0] + "_"
+	// Only a name the run generates, owned as the run creates it: the live database's owner.
 	rows, err = r.query(ctx, `SELECT datname::pg_catalog.text FROM pg_catalog.pg_database
-WHERE pg_catalog.starts_with(datname::pg_catalog.text, $1) ORDER BY 1`, r.scratchPrefix)
+WHERE datname::pg_catalog.text OPERATOR(pg_catalog.~) ('^' OPERATOR(pg_catalog.||) $1 OPERATOR(pg_catalog.||) '[0-9a-f]{12}$')
+AND datdba OPERATOR(pg_catalog.=) (SELECT datdba FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
+ORDER BY 1`, r.scratchPrefix)
 	if err != nil {
 		return err
 	}
@@ -187,6 +190,22 @@ ORDER BY 1, 2`)
 	return nil
 }
 
+// scratchConnectError is a failure to connect to the scratch database once it exists.
+type scratchConnectError struct{ err error }
+
+func (e *scratchConnectError) Error() string {
+	return "schema: the scratch database could not be reached"
+}
+func (e *scratchConnectError) Unwrap() error { return e.err }
+
+// scratchCreateError is the failure of the CREATE DATABASE of a scratch database.
+type scratchCreateError struct{ err error }
+
+func (e *scratchCreateError) Error() string {
+	return "schema: the scratch database could not be created"
+}
+func (e *scratchCreateError) Unwrap() error { return e.err }
+
 // declaredError is a statement of a declared schema that failed on the scratch database.
 type declaredError struct {
 	ref  string
@@ -218,6 +237,8 @@ func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 		var decl *declaredError
 		var changed *settingChanged
 		var pre *scratchRefusal
+		var conn *scratchConnectError
+		var create *scratchCreateError
 		switch {
 		case err == nil:
 		case errors.As(err, &pre):
@@ -227,15 +248,28 @@ func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 			r.refuse(RunError{File: declaredName(changed.ref), Code: CodeDeclaredFailed,
 				Message: fmt.Sprintf("replaying version %s's declared schema changed a session setting the replay pins (search_path, TimeZone, DateStyle or check_function_bodies), so its reference schema cannot be trusted; a function the declared schema runs while creating an object must not change them", changed.ref)})
 			return false
+		case errors.As(err, &decl) && errors.As(err, &pgErr) && pgErr.Code == "55P03" && ctx.Err() == nil:
+			e := filterError(decl.err, declaredName(decl.ref), decl.stmt)
+			e.Message = fmt.Sprintf("a statement of version %s's declared schema waited longer than the run's lock_timeout on the scratch database; run again", decl.ref)
+			r.fail(e)
+			return false
 		case errors.As(err, &decl) && errors.As(err, &pgErr) && ctx.Err() == nil:
 			e := filterError(decl.err, declaredName(decl.ref), decl.stmt)
 			e.Code = CodeDeclaredFailed
 			e.Message = fmt.Sprintf("version %s's declared schema does not load on a scratch database on this server, so its reference schema cannot be built", decl.ref)
 			r.refuse(e)
 			return false
-		case errors.As(err, &pgErr) && pgErr.Code == "42501" && ctx.Err() == nil:
+		case errors.As(err, &create) && errors.As(err, &pgErr) && pgErr.Code == "42501" && ctx.Err() == nil:
 			r.refuse(RunError{SQLState: pgErr.Code, Condition: conditionNames[pgErr.Code], Code: CodeNoCreateDB,
 				Message: "the run's role cannot create a database: it needs CREATEDB to build each version's reference schema on a scratch database before it changes this one; grant it with ALTER ROLE ... CREATEDB"})
+			return false
+		case errors.As(err, &conn) && errors.As(err, &pgErr) && pgErr.Code == "42501" && ctx.Err() == nil:
+			r.refuse(RunError{SQLState: pgErr.Code, Condition: conditionNames[pgErr.Code], Code: CodeScratchNoConnect,
+				Message: "the run's role may not connect to the scratch database it created (CONNECT); it needs CONNECT on new databases, which PUBLIC has unless revoked, to build each version's reference schema"})
+			return false
+		case errors.As(err, &conn) && errors.As(err, &pgErr) && (pgErr.Code == "28000" || pgErr.Code == "28P01") && ctx.Err() == nil:
+			r.refuse(RunError{SQLState: pgErr.Code, Condition: conditionNames[pgErr.Code], Code: CodeScratchRejected,
+				Message: "the server rejects the run's connection to the scratch database it created (pg_hba.conf or authentication); admit the run's role to databases named zentoris_scratch_*, as to this one"})
 			return false
 		default:
 			r.fail(filterError(err, "", 0))
@@ -282,18 +316,25 @@ func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, 
 		}
 		// CREATE DATABASE is the role's own statement: a missing CREATEDB must keep its SQLSTATE.
 		if _, _, err := execParams(ctx, r.pc, rows[0][0]); err != nil {
-			return err
+			return &scratchCreateError{err}
 		}
 		created = true
 		return r.copySettings(ctx, name)
 	}); err != nil {
 		return nil, err
 	}
+	if h := r.in.hooks; h != nil && h.afterScratchCreate != nil {
+		h.afterScratchCreate(name)
+	}
 	cfg := r.cfg.Copy()
 	cfg.Database = name
-	c, err := pgconn.ConnectConfig(ctx, cfg)
+	connect := pgconn.ConnectConfig
+	if h := r.in.hooks; h != nil && h.connectScratch != nil {
+		connect = h.connectScratch
+	}
+	c, err := connect(ctx, cfg)
 	if err != nil {
-		return nil, err
+		return nil, &scratchConnectError{err}
 	}
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -321,7 +362,9 @@ func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := query(ctx, `SELECT pg_catalog.set_config('lock_timeout', '0', false), pg_catalog.set_config('statement_timeout', '0', false)`); err != nil {
+	// The run's own limits, as a statement of a step without limits of its own runs under.
+	if _, err := query(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1, false), pg_catalog.set_config('statement_timeout', '0', false)`,
+		strconv.FormatInt(r.lockTimeout.Milliseconds(), 10)); err != nil {
 		return nil, err
 	}
 	for k, s := range v.declared {
