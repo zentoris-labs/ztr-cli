@@ -316,3 +316,47 @@ func TestDeclarativeInputJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDeclarativeDeclaredSchemaCannotReachTheLiveDatabase(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	live := currentDatabase(t, d.db)
+	// Objects and no ledger: the run would build the target's reference to decide on an adoption.
+	d.exec("CREATE TABLE public.t (id int)")
+	schema := []string{"CREATE TABLE public.t (id int)", "ALTER DATABASE " + live + " SET search_path = elsewhere"}
+	in := DeclarativeInput{Target: "v1", Approval: ApproveNone, Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema[:1])},
+	}, CreateScript: stmts(schema[:1])}
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	if e := r.res.Errors[0]; e.File != "declared:v1" || !strings.Contains(e.Message, "statement 2: ALTER DATABASE does not alter") {
+		t.Fatalf("error = %+v", e)
+	}
+	wantEqual(t, "database settings", d.strings(`SELECT pg_catalog.array_to_string(setconfig, ',') FROM pg_db_role_setting s JOIN pg_database b ON b.oid = s.setdatabase WHERE b.datname = $1`, live), []string{})
+	if strings.Contains(r.log, "reference") {
+		t.Fatalf("the run built a reference:\n%s", r.log)
+	}
+}
+
+func TestDeclarativeReplayThatChangesAPinnedSettingRefuses(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	// The server evaluates a non-volatile default of an added column while creating it.
+	schema := []string{
+		"CREATE FUNCTION public.unpin() RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT length(pg_catalog.set_config('search_path', 'pg_catalog', false)) $$",
+		"CREATE TABLE public.t (id int)",
+		"ALTER TABLE public.t ADD COLUMN c int DEFAULT public.unpin()",
+	}
+	in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema)},
+	}, CreateScript: stmts(schema)}
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	if e := r.res.Errors[0]; e.Code != CodeDeclaredFailed || e.File != "declared:v1" || !strings.Contains(e.Message, "changed a session setting") {
+		t.Fatalf("error = %+v", e)
+	}
+	if d.exists("public.t") {
+		t.Fatal("the create script ran")
+	}
+	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+}

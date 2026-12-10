@@ -52,7 +52,19 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    is compared with the target's reference only. A record read on another PostgreSQL major
    is treated as no record.
 
-6. **The result reports the catalog hash per version.** `Result.Recorded` lists each
+6. **A declared schema holds object DDL only.** The replay runs before any step is
+   approved, as the run's role, on the database's server, so the run does not trust the
+   input: a declared statement may only be `CREATE`, `ALTER`, `COMMENT`, `GRANT` or
+   `REVOKE` of an object in the owned namespaces (an unqualified name is in `public`, the
+   pinned `search_path`). Databases, roles, tablespaces, `ALTER SYSTEM`, settings,
+   transaction control, `COPY`, `DO`, `CALL`, `LOAD`, data statements, anything the
+   destructive rules match, `CREATE TABLE ... AS` and a materialized view without
+   `WITH NO DATA` (whose query would run) refuse the input before the run connects. After
+   the replay the run checks that the pinned settings still hold, since a function the
+   server runs while creating an object (an added column's default) is not visible to a
+   check of the statement's text.
+
+7. **The result reports the catalog hash per version.** `Result.Recorded` lists each
    version whose catalog hash the run found or recorded on the database. Three new
    `RunError.Code` values, each with the verdict `refused`: `step-mismatch` (a step did not
    produce its reference; a transactional step was rolled back), `no-createdb` and

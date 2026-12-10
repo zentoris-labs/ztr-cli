@@ -498,7 +498,7 @@ func TestDeclarativeNeedsApproval(t *testing.T) {
 	d := newTestDB(t)
 	wantVerdict(t, d.declare(f.input("v2")), VerdictApplied)
 	drop := []string{"DROP TABLE public.audit"}
-	versions := append(f.versions()[:2], DeclarativeVersion{Ref: "v3d", Parent: "v2", DeclaredHash: declared("v3d"), Declared: createScript(declV1, declV2, drop), Step: stmts(drop)})
+	versions := append(f.versions()[:2], DeclarativeVersion{Ref: "v3d", Parent: "v2", DeclaredHash: declared("v3d"), Declared: createScript(declV1, declV2[:2]), Step: stmts(drop)})
 	in := DeclarativeInput{Target: "v3d", Versions: versions, Approval: ApproveAdditiveOnly}
 	r := d.declare(in)
 	wantVerdict(t, r, VerdictNeedsApproval)

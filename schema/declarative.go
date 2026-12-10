@@ -32,7 +32,10 @@ type DeclarativeVersion struct {
 	// scratch database to build the version's reference schema, which a step must
 	// produce. It is required for the target and for every version whose step the run
 	// applies, and is otherwise optional; nil means not sent. It is checked like a txmode
-	// none migration file, so its statements' SQL joined may not exceed MaxFileBytes.
+	// none migration file, so its statements' SQL joined may not exceed MaxFileBytes, and it
+	// may hold only CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in the owned
+	// namespaces (an unqualified name is in public), with every materialized view WITH NO
+	// DATA, since it is replayed before any step is approved.
 	Declared []string `json:"declared,omitempty"`
 	// Step is the stored statement list that takes the parent's schema to this
 	// version's, in order, one SQL statement per entry. It is run as stored, never
@@ -385,7 +388,7 @@ func (r *runner) validateDeclarative() bool {
 		if v.Declared == nil {
 			continue
 		}
-		declared, msg := parseDeclared(v.Declared)
+		declared, msg := parseDeclared(v.Declared, newDeclaredScope(d.ns))
 		if msg != "" {
 			errs = append(errs, RunError{File: declaredName(v.Ref), Message: "the declared schema is refused: " + msg})
 		}
@@ -428,8 +431,8 @@ func declaredBytes(stmts []string) int {
 	return n
 }
 
-// parseDeclared checks a declared schema as a txmode none file, so nothing changes how later statements replay.
-func parseDeclared(stmts []string) ([]Statement, string) {
+// parseDeclared checks a declared schema as a txmode none file and admits only object DDL in scope.
+func parseDeclared(stmts []string, scope declaredScope) ([]Statement, string) {
 	for i, s := range stmts {
 		got, err := Split(s)
 		if err != nil || len(got) != 1 {
@@ -452,6 +455,11 @@ func parseDeclared(stmts []string) ([]Statement, string) {
 	}
 	if len(parsed) != len(stmts) {
 		return nil, "every entry must hold exactly one SQL statement"
+	}
+	for i, st := range parsed {
+		if msg := declaredRefusal(st.tokens, scope); msg != "" {
+			return nil, fmt.Sprintf("statement %d: %s; a declared schema holds only CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in the owned namespaces", i+1, msg)
+		}
 	}
 	return parsed, ""
 }

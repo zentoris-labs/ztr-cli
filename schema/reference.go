@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -21,6 +23,22 @@ var pinnedSettings = [][2]string{
 	{"TimeZone", "UTC"},
 	{"DateStyle", "ISO, MDY"},
 	{"check_function_bodies", "off"},
+}
+
+// pinnedQuery reads the pinnedSettings as the session has them.
+var pinnedQuery = func() string {
+	cols := make([]string, len(pinnedSettings))
+	for i, kv := range pinnedSettings {
+		cols[i] = "pg_catalog.current_setting('" + kv[0] + "')"
+	}
+	return "SELECT " + strings.Join(cols, ", ")
+}()
+
+// settingChanged is a replay whose declared statements changed a pinned setting.
+type settingChanged struct{ ref string }
+
+func (e *settingChanged) Error() string {
+	return "schema: a declared statement changed a pinned setting"
 }
 
 // pinSettings applies pinnedSettings to session c.
@@ -131,8 +149,13 @@ func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 		c, err := r.buildReference(ctx, v)
 		var pgErr *pgconn.PgError
 		var decl *declaredError
+		var changed *settingChanged
 		switch {
 		case err == nil:
+		case errors.As(err, &changed):
+			r.refuse(RunError{File: declaredName(changed.ref), Code: CodeDeclaredFailed,
+				Message: fmt.Sprintf("replaying version %s's declared schema changed a session setting the replay pins (search_path, TimeZone, DateStyle or check_function_bodies), so its reference schema cannot be trusted; a function the declared schema runs while creating an object must not change them", changed.ref)})
+			return false
 		case errors.As(err, &decl) && errors.As(err, &pgErr) && ctx.Err() == nil:
 			e := filterError(decl.err, declaredName(decl.ref), decl.stmt)
 			e.Code = CodeDeclaredFailed
@@ -220,6 +243,10 @@ func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, 
 	if err := pinSettings(ctx, c); err != nil {
 		return nil, err
 	}
+	pinned, err := query(ctx, pinnedQuery)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := query(ctx, `SELECT pg_catalog.set_config('lock_timeout', '0', false), pg_catalog.set_config('statement_timeout', '0', false)`); err != nil {
 		return nil, err
 	}
@@ -227,6 +254,12 @@ func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, 
 		if _, _, err := execParams(ctx, c, s.SQL); err != nil {
 			return nil, &declaredError{ref: v.Ref, stmt: k + 1, err: err}
 		}
+	}
+	// A function the server ran while creating an object could have changed them.
+	if after, err := query(ctx, pinnedQuery); err != nil {
+		return nil, err
+	} else if !slices.Equal(after[0], pinned[0]) {
+		return nil, &settingChanged{ref: v.Ref}
 	}
 	if _, err := query(ctx, `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`); err != nil {
 		return nil, err
