@@ -17,6 +17,7 @@ func TestParseDeclaredAdmitsObjectDDLInTheOwnedNamespaces(t *testing.T) {
 		"CREATE EXTENSION IF NOT EXISTS pgcrypto",
 		"CREATE EXTENSION citext WITH SCHEMA app",
 		`CREATE EXTENSION IF NOT EXISTS "uuid-ossp" SCHEMA public`,
+		"CREATE EXTENSION IF NOT EXISTS vector",
 		"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS orders_note ON ONLY public.orders (note)",
 		"CREATE INDEX ON app.queue (id)",
 		"CREATE OR REPLACE VIEW app.v AS SELECT 1 AS one",

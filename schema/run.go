@@ -58,6 +58,8 @@ type runner struct {
 	cfg *pgconn.Config
 	// scratchPrefix starts the names of this database's scratch databases.
 	scratchPrefix string
+	// superChecked is set once a declarative run checked whether its role is a superuser.
+	superChecked bool
 
 	lockTimeout time.Duration
 	// concurrentLockTimeout bounds each lock wait of a concurrent index statement.

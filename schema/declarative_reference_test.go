@@ -477,7 +477,7 @@ func TestDeclarativeDeclaredFunctionCannotReachBeyondTheScratchDatabase(t *testi
 	if r.res.Verdict == VerdictApplied {
 		t.Fatalf("verdict %q", r.res.Verdict)
 	}
-	if !strings.Contains(r.log, "reference") {
+	if !strings.Contains(r.log, "built the reference schema of v1") {
 		t.Fatalf("the run built no reference:\n%s", r.log)
 	}
 	settings := `SELECT pg_catalog.array_to_string(setconfig, ',') FROM pg_db_role_setting s JOIN pg_database b ON b.oid = s.setdatabase WHERE b.datname = $1`
@@ -533,6 +533,44 @@ func TestDeclarativeReplayStatementIsBounded(t *testing.T) {
 		t.Fatal("the create script ran")
 	}
 	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+}
+
+func TestDeclarativeDeclaredVectorColumnReplays(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	if len(d.strings(`SELECT name FROM pg_available_extensions WHERE name = 'vector'`)) == 0 {
+		t.Skip("the test server does not have the vector extension")
+	}
+	schema := []string{"CREATE EXTENSION IF NOT EXISTS vector", "CREATE TABLE public.items (id int, embedding public.vector(3))"}
+	in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema)},
+	}, CreateScript: stmts(schema)}
+	r := d.declare(in)
+	if r.res.Verdict != VerdictApplied {
+		t.Fatalf("verdict %q, errors %v, mismatch %+v", r.res.Verdict, r.res.Errors, r.res.Mismatch)
+	}
+	if !d.exists("public.items") {
+		t.Fatal("the table was not created")
+	}
+}
+
+func TestDeclarativeRunWarnsWhenItsRoleIsASuperuser(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	f := fixture(t)
+	const warning = "warning: the run's role is a superuser"
+	r := d.declare(f.input("v1"))
+	wantVerdict(t, r, VerdictApplied)
+	if n := strings.Count(r.log, warning); n != 1 {
+		t.Fatalf("%d warnings in the log:\n%s", n, r.log)
+	}
+	other := newTestDB(t)
+	_, app := ownedBy(t, other)
+	r = other.declareOn(other.openAs(app), f.input("v1"))
+	wantVerdict(t, r, VerdictApplied)
+	if strings.Contains(r.log, warning) {
+		t.Fatalf("a run as a role that is no superuser warned:\n%s", r.log)
+	}
 }
 
 func TestDeclarativeReplayThatChangesAPinnedSettingRefuses(t *testing.T) {

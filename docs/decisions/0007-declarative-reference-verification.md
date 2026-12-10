@@ -67,8 +67,9 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    keeps to its database: `btree_gin`, `btree_gist`, `citext`, `cube`, `dict_int`,
    `fuzzystrmatch`, `hstore`, `intarray`, `isn`, `lo`, `ltree`, `pg_trgm`, `pgcrypto`,
    `plpgsql`, `seg`, `tablefunc`, `tsm_system_rows`, `tsm_system_time`, `unaccent` and
-   `uuid-ossp` (not `tcn`, which sends notifications); any other (`dblink`,
-   `postgres_fdw`, `file_fdw`, `adminpack`, an untrusted language) refuses the input.
+   `uuid-ossp` (not `tcn`, which sends notifications), and `vector` (pgvector), whose
+   types the platform's schemas use; any other (`dblink`, `postgres_fdw`, `file_fdw`,
+   `adminpack`, an untrusted language, `postgis`) refuses the input.
 
    A check of the text cannot see into a function, and an immutable function may call a
    volatile one. The server runs a function while it creates an object for a generated
@@ -92,7 +93,8 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    the same role), which no rollback undoes. An additive step the run applies without
    approval has the same exposure. A run whose role is a superuser also lets such a
    function reach the server's files and programs (`COPY ... TO PROGRAM`), as any step
-   it applies could; run as the database owner, not a superuser.
+   it applies could; run as the database owner, not a superuser. A run whose role is a
+   superuser logs a warning saying so, and goes on.
 
 7. **The result reports the catalog hash per version.** `Result.Recorded` lists each
    version whose catalog hash the run found or recorded on the database. New

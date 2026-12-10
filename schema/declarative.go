@@ -612,6 +612,9 @@ func (r *runner) declarativeSession(ctx context.Context) {
 	d := r.decl
 	var pl declPlan
 	if err := r.unit(ctx, true, func() error {
+		if err := r.warnSuperuser(ctx); err != nil {
+			return err
+		}
 		if err := r.sweepScratch(ctx); err != nil {
 			return err
 		}

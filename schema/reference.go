@@ -169,6 +169,23 @@ WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database() AND r.rolna
 	return nil
 }
 
+// warnSuperuser logs, once a run, that the run's role is a superuser: the replay runs
+// before any approval, and a declared function runs there with the role's rights.
+func (r *runner) warnSuperuser(ctx context.Context) error {
+	if r.superChecked {
+		return nil
+	}
+	rows, err := r.query(ctx, `SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER`)
+	if err != nil {
+		return err
+	}
+	r.superChecked = true
+	if len(rows) == 1 && rows[0][0] == "t" {
+		r.logf("warning: the run's role is a superuser, so a function a declared schema creates can run with superuser rights during its replay on a scratch database, before any approval; run as the database owner instead")
+	}
+	return nil
+}
+
 // copySettings gives scratch database name the defaults this database has for every
 // role and for the session's role (pg_db_role_setting), set FROM CURRENT so a list keeps its items.
 func (r *runner) copySettings(ctx context.Context, name string) error {

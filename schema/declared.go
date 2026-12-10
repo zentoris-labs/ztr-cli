@@ -215,7 +215,8 @@ func (s declaredScope) createRefusal(w words) string {
 }
 
 // declaredExtensions are the extensions a declared schema may create: those PostgreSQL
-// ships marked trusted, but tcn, which sends notifications. Each keeps to the database
+// ships marked trusted, but tcn, which sends notifications, and vector, whose types the
+// platform's schemas use. Each keeps to the database
 // it is created in; one that reaches beyond it (dblink, postgres_fdw, file_fdw, adminpack,
 // an untrusted language) could do so from the replay, which runs before any approval.
 var declaredExtensions = map[string]bool{
@@ -223,7 +224,7 @@ var declaredExtensions = map[string]bool{
 	"fuzzystrmatch": true, "hstore": true, "intarray": true, "isn": true, "lo": true,
 	"ltree": true, "pg_trgm": true, "pgcrypto": true, "plpgsql": true, "seg": true,
 	"tablefunc": true, "tsm_system_rows": true, "tsm_system_time": true, "unaccent": true,
-	"uuid-ossp": true,
+	"uuid-ossp": true, "vector": true,
 }
 
 // onTable checks the object named at i, then the table named after the top-level
