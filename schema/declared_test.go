@@ -116,6 +116,7 @@ func TestParseDeclaredRefusesWhatReachesBeyondTheOwnedNamespaces(t *testing.T) {
 		{"SECURITY LABEL ON TABLE public.orders IS 'x'", "SECURITY is not object DDL"},
 		{"VACUUM public.orders", "VACUUM"},
 		{"BEGIN", "transaction"},
+		{"ALTER TABLE app.queue DETACH PARTITION app.queue_1 CONCURRENTLY", "cannot run in a transaction"},
 		{"SET search_path = x", "SET"},
 	} {
 		_, msg := parseDeclared([]string{c.sql}, scope)
@@ -126,5 +127,22 @@ func TestParseDeclaredRefusesWhatReachesBeyondTheOwnedNamespaces(t *testing.T) {
 	// Without public owned, an unqualified name is outside the owned namespaces.
 	if _, msg := parseDeclared([]string{"CREATE TABLE t (id int)"}, newDeclaredScope([]string{"app"})); !strings.Contains(msg, "table t is not in an owned namespace") {
 		t.Errorf("unqualified name with public not owned: %q", msg)
+	}
+}
+
+func TestParseDeclaredReplaysEachStatementInOneTransaction(t *testing.T) {
+	scope := newDeclaredScope([]string{"public"})
+	got, msg := parseDeclared([]string{
+		"CREATE UNIQUE INDEX /* c */ CONCURRENTLY IF NOT EXISTS orders_note ON public.orders (note)",
+		"ALTER TYPE public.mood ADD VALUE 'meh'",
+	}, scope)
+	if msg != "" {
+		t.Fatal(msg)
+	}
+	if want := "CREATE UNIQUE INDEX /* c */  IF NOT EXISTS orders_note ON public.orders (note)"; got[0].SQL != want {
+		t.Errorf("index: %q, want %q", got[0].SQL, want)
+	}
+	if want := "ALTER TYPE public.mood ADD VALUE 'meh'"; got[1].SQL != want {
+		t.Errorf("enum label: %q, want %q", got[1].SQL, want)
 	}
 }

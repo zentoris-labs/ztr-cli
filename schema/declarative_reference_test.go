@@ -450,6 +450,62 @@ func TestDeclarativeDeclaredSchemaCannotReachTheLiveDatabase(t *testing.T) {
 	}
 }
 
+func TestDeclarativeDeclaredFunctionCannotReachBeyondTheScratchDatabase(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	live := currentDatabase(t, d.db)
+	role := "ztr_probe_" + strings.TrimPrefix(live, "ztr_apply_")
+	t.Cleanup(func() { _, _ = d.admin.Exec("DROP ROLE IF EXISTS " + role) })
+	d.exec("CREATE TABLE public.t (id int)")
+	// An immutable function may call a volatile one; the server runs it for an added
+	// column's default and for a partition bound while it creates them.
+	schema := []string{
+		"CREATE TABLE public.t (id int)",
+		"CREATE FUNCTION public.g() RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'ALTER DATABASE " + live + " SET work_mem = ''7MB'''; EXECUTE 'CREATE ROLE " + role + "'; RETURN 1; END $$",
+		"CREATE FUNCTION public.f() RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN RETURN public.g(); END $$",
+		"ALTER TABLE public.t ADD COLUMN c int DEFAULT public.f()",
+	}
+	in := DeclarativeInput{Target: "v1", Approval: ApproveNone, Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema[:1])},
+	}, CreateScript: stmts(schema[:1])}
+	r := d.declare(in)
+	if r.res.Verdict == VerdictApplied {
+		t.Fatalf("verdict %q", r.res.Verdict)
+	}
+	if !strings.Contains(r.log, "reference") {
+		t.Fatalf("the run built no reference:\n%s", r.log)
+	}
+	settings := `SELECT pg_catalog.array_to_string(setconfig, ',') FROM pg_db_role_setting s JOIN pg_database b ON b.oid = s.setdatabase WHERE b.datname = $1`
+	wantEqual(t, "database settings", d.strings(settings, live), []string{})
+	wantEqual(t, "roles", d.strings(`SELECT rolname FROM pg_roles WHERE rolname = $1`, role), []string{})
+
+	in.Versions[0].Declared = []string{
+		schema[0], schema[1],
+		"CREATE TABLE public.p (k int) PARTITION BY RANGE (k)",
+		"CREATE TABLE public.p1 PARTITION OF public.p FOR VALUES FROM (0) TO (public.g())",
+	}
+	r = d.declare(in)
+	if r.res.Verdict == VerdictApplied {
+		t.Fatalf("verdict %q", r.res.Verdict)
+	}
+	wantEqual(t, "database settings", d.strings(settings, live), []string{})
+	wantEqual(t, "roles", d.strings(`SELECT rolname FROM pg_roles WHERE rolname = $1`, role), []string{})
+	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+}
+
+func TestDeclarativeDeclaredIndexBuiltConcurrentlyReplays(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	schema := []string{"CREATE TABLE public.t (id int)", "CREATE INDEX CONCURRENTLY t_id ON public.t (id)"}
+	in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema)},
+	}, CreateScript: stmts([]string{schema[0], "CREATE INDEX t_id ON public.t (id)"})}
+	r := d.declare(in)
+	if r.res.Verdict != VerdictApplied {
+		t.Fatalf("verdict %q, errors %v", r.res.Verdict, r.res.Errors)
+	}
+}
+
 func TestDeclarativeReplayThatChangesAPinnedSettingRefuses(t *testing.T) {
 	testDatabaseURL(t)
 	d := newTestDB(t)
@@ -533,13 +589,20 @@ func TestDeclarativeScratchDatabaseHasTheDatabasesOwner(t *testing.T) {
 	}
 
 	d.exec("REVOKE " + owner + " FROM " + app)
+	// A scratch database an earlier run left, which the role can no longer drop, is kept.
+	orphan := d.scratchPrefix() + "0123456789ab"
+	d.exec("CREATE DATABASE " + orphan + " OWNER " + owner)
+	t.Cleanup(func() { _, _ = d.admin.Exec("DROP DATABASE IF EXISTS " + orphan) })
 	r = d.declareOn(d.openAs(app), f.input("v2"))
 	wantVerdict(t, r, VerdictRefused)
 	if e := r.res.Errors[0]; e.Code != CodeNotOwnerMember {
 		t.Fatalf("error = %+v", e)
 	}
+	if !strings.Contains(r.log, "could not remove the scratch database "+orphan) {
+		t.Fatalf("log:\n%s", r.log)
+	}
 	wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 1"})
-	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{orphan})
 }
 
 func TestDeclarativeScratchDatabaseHasTheDatabasesDefaults(t *testing.T) {

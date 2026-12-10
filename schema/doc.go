@@ -209,7 +209,11 @@
 // any approval, so they may only be CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in
 // the owned namespaces, an unqualified name being in public, and a materialized view is
 // declared WITH NO DATA; a role, database, tablespace, setting, data or a query refuses
-// the input before the run connects. The Result adds "lineage"
+// the input before the run connects. They replay in one transaction that is rolled back
+// after the reference is read, so what a declared function does beyond the scratch
+// database while the server creates an object is undone: CREATE INDEX CONCURRENTLY
+// replays as CREATE INDEX, another statement that cannot run in a transaction refuses the
+// input, and an enum label a statement adds cannot be used by a later one. The Result adds "lineage"
 // (where the database was found), "recorded" (each version whose catalog hash the run
 // found or recorded on the database), for drift "drift", and for a schema that does not
 // match a reference schema "mismatch" (the same shape as "drift", its baseline the

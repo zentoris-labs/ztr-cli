@@ -367,6 +367,11 @@ func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, 
 		strconv.FormatInt(r.lockTimeout.Milliseconds(), 10)); err != nil {
 		return nil, err
 	}
+	// One transaction, rolled back: what a declared function does beyond the scratch
+	// database while the server creates an object (a role, another database's settings) is undone.
+	if _, err := query(ctx, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
+		return nil, err
+	}
 	for k, s := range v.declared {
 		if _, _, err := execParams(ctx, c, s.SQL); err != nil {
 			return nil, &declaredError{ref: v.Ref, stmt: k + 1, err: err}
@@ -377,9 +382,6 @@ func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, 
 		return nil, err
 	} else if !slices.Equal(after[0], pinned[0]) {
 		return nil, &settingChanged{ref: v.Ref}
-	}
-	if _, err := query(ctx, `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`); err != nil {
-		return nil, err
 	}
 	cat, err := readCatalog(ctx, sessionCatalogQuery(c), r.decl.ns)
 	_, _ = query(ctx, `ROLLBACK`)

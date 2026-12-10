@@ -62,10 +62,18 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    pinned `search_path`). Databases, roles, tablespaces, `ALTER SYSTEM`, settings,
    transaction control, `COPY`, `DO`, `CALL`, `LOAD`, data statements, anything the
    destructive rules match, `CREATE TABLE ... AS` and a materialized view without
-   `WITH NO DATA` (whose query would run) refuse the input before the run connects. After
-   the replay the run checks that the pinned settings still hold, since a function the
-   server runs while creating an object (an added column's default) is not visible to a
-   check of the statement's text.
+   `WITH NO DATA` (whose query would run) refuse the input before the run connects. A
+   check of the text cannot see into a function the server runs while it creates an
+   object (an added column's default, a partition bound), and an immutable function may
+   call a volatile one. So the replay runs in one transaction, the reference is read
+   inside it, and it is rolled back: a role, another database's settings or a grant such
+   a function makes is undone. `CREATE INDEX CONCURRENTLY` replays as `CREATE INDEX`
+   (the same index); another statement that cannot run in a transaction refuses the
+   input, and an enum label `ALTER TYPE ... ADD VALUE` adds cannot be used by a later
+   declared statement. The run also checks that the pinned settings still hold before it
+   reads the reference. What such a function does outside the transaction is not undone:
+   that needs a privilege the run's role should not hold, such as superuser (`COPY ... TO
+   PROGRAM`, or an extension that opens its own connection).
 
 7. **The result reports the catalog hash per version.** `Result.Recorded` lists each
    version whose catalog hash the run found or recorded on the database. New

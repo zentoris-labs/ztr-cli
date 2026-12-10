@@ -249,9 +249,10 @@ type parsedStep struct {
 // Every step is verified against its version's reference schema: before the first
 // statement of a run touches the database, the run replays the declared schema
 // (DeclarativeVersion.Declared) of each version whose step it applies, statement by
-// statement, on a scratch database of the same server, created from template0 with the
-// database's encoding, locale and owner and its defaults for every role and the run's
-// role (ALTER DATABASE and ALTER ROLE ... IN DATABASE ... SET), named by a fixed prefix
+// statement in one transaction it rolls back, on a scratch database of the same server,
+// created from template0 with the database's encoding, locale and owner and its defaults
+// for every role and the run's role (ALTER DATABASE and ALTER ROLE ... IN DATABASE ...
+// SET), named by a fixed prefix
 // and the database's OID, and reads its hash under the run's lock_timeout; the scratch
 // database is dropped again, and any an earlier run left (a name of exactly that pattern
 // owned by the database's owner) is removed when the next run starts. A reference is built once
@@ -484,6 +485,17 @@ func parseDeclared(stmts []string, scope declaredScope) ([]Statement, string) {
 	for i, st := range parsed {
 		if msg := declaredRefusal(st.tokens, scope); msg != "" {
 			return nil, fmt.Sprintf("statement %d: %s; a declared schema holds only CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in the owned namespaces", i+1, msg)
+		}
+		w := words(st.tokens)
+		switch {
+		case !st.RunsAlone || addedEnumLabel(st.tokens) != nil:
+		case w.up(0) == "CREATE" && w.seq(w.skip(1, "UNIQUE"), "INDEX", "CONCURRENTLY"):
+			// The replay runs in one transaction; an index built at once is the same index.
+			c := st.tokens[w.skip(1, "UNIQUE")+1]
+			off := st.tokens[0].start
+			parsed[i].SQL = st.SQL[:c.start-off] + st.SQL[c.end-off:]
+		default:
+			return nil, fmt.Sprintf("statement %d: %s cannot run in a transaction; a declared schema replays in one", i+1, nonTransactional(st.tokens))
 		}
 	}
 	return parsed, ""
