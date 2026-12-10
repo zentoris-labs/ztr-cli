@@ -62,6 +62,14 @@ func TestDeclarativeStepDifferingFromItsReferenceRollsBack(t *testing.T) {
 	wantEqual(t, "recorded", d.strings(`SELECT version FROM zentoris.schema_catalog`), []string{"p"})
 	wantEqual(t, "pending", r.res.Pending, []PendingStep{{Name: "t", Approved: true}})
 	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+	if m := r.res.Mismatch; m == nil || m.Baseline != "t" || len(m.Changes) == 0 || !strings.Contains(e.Message, "see mismatch") {
+		t.Fatalf("mismatch = %+v, error = %+v", m, e)
+	}
+	for _, c := range r.res.Mismatch.Changes {
+		if !strings.HasPrefix(c.Object, "public.c") {
+			t.Fatalf("a change outside the step's table: %+v", r.res.Mismatch.Changes)
+		}
+	}
 
 	// A step that does produce the declared schema is applied.
 	in.Versions[1].Step = stmts(in.Versions[1].Declared[1:])
@@ -124,8 +132,7 @@ func TestDeclarativeNeedsCreateDBOnlyToVerify(t *testing.T) {
 
 	r = d.declare(f.input("v2"))
 	wantVerdict(t, r, VerdictRefused)
-	wantEqual(t, "error", r.res.Errors[0], RunError{SQLState: "42501", Condition: "insufficient_privilege", Code: CodeNoCreateDB,
-		Message: r.res.Errors[0].Message})
+	wantEqual(t, "error", r.res.Errors[0], RunError{Code: CodeNoCreateDB, Message: r.res.Errors[0].Message})
 	if !strings.Contains(r.res.Errors[0].Message, "CREATEDB") {
 		t.Fatalf("error = %+v", r.res.Errors[0])
 	}
@@ -399,4 +406,76 @@ func TestDeclarativeReferenceIsSharedOnlyByTheSameDeclaredText(t *testing.T) {
 	r := d.declare(in)
 	wantVerdict(t, r, VerdictApplied)
 	wantEqual(t, "steps", stepNames(r.res.Steps), []string{"x", "y"})
+}
+
+// ownedBy makes role owner, a login role, the owner of d's database and a role the run's role app is a member of.
+func ownedBy(t *testing.T, d *testDB) (owner, app string) {
+	t.Helper()
+	owner, app = d.loginRole("CREATEDB"), d.loginRole("CREATEDB")
+	d.exec("ALTER DATABASE " + currentDatabase(t, d.db) + " OWNER TO " + owner)
+	d.exec("GRANT " + owner + " TO " + app)
+	return owner, app
+}
+
+func TestDeclarativeScratchDatabaseHasTheDatabasesOwner(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	owner, app := ownedBy(t, d)
+	// Objects the run's role creates render as the role's on the database, as the database owner's on a scratch database it owns.
+	f := fixture(t)
+	r := d.declareOn(d.openAs(app), f.input("v1"))
+	if r.res.Verdict != VerdictApplied {
+		t.Fatalf("verdict %q, errors %v, mismatch %+v", r.res.Verdict, r.res.Errors, r.res.Mismatch)
+	}
+
+	d.exec("REVOKE " + owner + " FROM " + app)
+	r = d.declareOn(d.openAs(app), f.input("v2"))
+	wantVerdict(t, r, VerdictRefused)
+	if e := r.res.Errors[0]; e.Code != CodeNotOwnerMember {
+		t.Fatalf("error = %+v", e)
+	}
+	wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 1"})
+	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+}
+
+func TestDeclarativeScratchDatabaseHasTheDatabasesDefaults(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	live := currentDatabase(t, d.db)
+	// Under sql_standard, which the role's default in this database outranks the database's with, '-1 2:00' is minus 26 hours.
+	d.exec("ALTER DATABASE " + live + " SET IntervalStyle = 'postgres_verbose'")
+	d.exec("ALTER ROLE CURRENT_USER IN DATABASE " + live + " SET IntervalStyle = 'sql_standard'")
+	t.Cleanup(func() { _, _ = d.admin.Exec("ALTER ROLE CURRENT_USER IN DATABASE " + live + " RESET ALL") })
+	schema := []string{"CREATE TABLE public.jobs (every interval DEFAULT '-1 2:00')", "COMMENT ON TABLE public.jobs IS 'x'"}
+	in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema)},
+	}, CreateScript: stmts(schema)}
+	r := d.declare(in)
+	if r.res.Verdict != VerdictApplied {
+		t.Fatalf("verdict %q, errors %v, mismatch %+v", r.res.Verdict, r.res.Errors, r.res.Mismatch)
+	}
+}
+
+func TestDeclarativeStepThatCannotRollBackNeedsItsParentsReference(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	owner, app := ownedBy(t, d)
+	f := fixture(t)
+	// Recorded as the owner's objects; the run's role then changes, so its references render another owner.
+	wantVerdict(t, d.declareOn(d.openAs(owner), f.input("v1")), VerdictApplied)
+	before := mustHash(t, d.db, nil)
+
+	r := d.declareOn(d.openAs(app), f.input("v2"))
+	wantVerdict(t, r, VerdictRefused)
+	if e := r.res.Errors[0]; e.Code != CodeSetupMismatch || e.File != "v2" || !strings.Contains(e.Message, "parent v1's reference schema") {
+		t.Fatalf("error = %+v", e)
+	}
+	if m := r.res.Mismatch; m == nil || m.Baseline != "v1" || len(m.Changes) == 0 {
+		t.Fatalf("mismatch = %+v", m)
+	}
+	d.wantHash(t, before)
+	wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 1"})
+	if d.exists("public.audit") {
+		t.Fatal("the step started")
+	}
 }

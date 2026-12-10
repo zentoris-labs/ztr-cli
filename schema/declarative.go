@@ -30,8 +30,9 @@ type DeclarativeVersion struct {
 	// Declared is the version's declared schema, one SQL statement per entry, in an order
 	// that creates every object after the objects it depends on. The run replays it on a
 	// scratch database to build the version's reference schema, which a step must
-	// produce. It is required for the target and for every version whose step the run
-	// applies, and is otherwise optional; nil means not sent. It is checked like a txmode
+	// produce. It is required for the target, for every version whose step the run
+	// applies and for the parent of such a step that cannot run in one transaction, and is
+	// otherwise optional; nil means not sent (CodeDeclaredMissing names a missing one). It is checked like a txmode
 	// none migration file, so its statements' SQL joined may not exceed MaxFileBytes, and it
 	// may hold only CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in the owned
 	// namespaces (an unqualified name is in public), with every materialized view WITH NO
@@ -245,12 +246,18 @@ type parsedStep struct {
 // statement of a run touches the database, the run replays the declared schema
 // (DeclarativeVersion.Declared) of each version whose step it applies, statement by
 // statement, on a scratch database of the same server, created from template0 with the
-// database's encoding and locale and named by a fixed prefix and the database's OID, and
-// reads its hash; the scratch database is dropped again, and any an earlier run left is
-// removed when the next run starts. A reference is built once per declared text, and not
-// at all when nothing is pending. The run's role needs CREATEDB for it; without it the
-// run is refused with CodeNoCreateDB, and a declared schema that fails on the scratch
-// database with CodeDeclaredFailed, both before anything was applied.
+// database's encoding, locale and owner and its defaults for every role and the run's
+// role (ALTER DATABASE and ALTER ROLE ... IN DATABASE ... SET), named by a fixed prefix
+// and the database's OID, and reads its hash; the scratch database is dropped again, and
+// any an earlier run left is removed when the next run starts. A reference is built once
+// per declared text, and not at all when nothing is pending. The run's role needs
+// CREATEDB and membership in the database's owner for it; without them the run is
+// refused with CodeNoCreateDB or CodeNotOwnerMember, and a declared schema that fails on
+// the scratch database with CodeDeclaredFailed, all before anything was applied. Before a
+// step that cannot run in one transaction, the reference of its parent must have the
+// database's hash too; otherwise the server's setup, not the step, would make the step
+// mismatch where it cannot be rolled back, and the run is refused with CodeSetupMismatch
+// before the step starts.
 //
 // A step is recorded only when the schema has its reference's hash, read inside the
 // transaction that records it, and the ledger then records that hash and the rows it was
@@ -265,7 +272,8 @@ type parsedStep struct {
 // records that, so every later run refuses it the same way, with the live hash and the
 // difference from the schema before the step, until the owned namespaces have the
 // version's schema (the step is then recorded) or the schema before the step (the step
-// then runs again from its start).
+// then runs again from its start). Both refusals show in Result.Mismatch which rows
+// differ from the reference schema.
 //
 // Before anything else, a global default privilege of the role the run's sessions start
 // as (ALTER DEFAULT PRIVILEGES without IN SCHEMA) refuses the run: every object a step
@@ -541,6 +549,12 @@ type declPending struct {
 	parentRef string
 }
 
+// verifiesParent reports whether p's parent's reference must match the database before
+// p starts: p cannot be rolled back, so a server-setup difference is caught first.
+func (p declPending) verifiesParent() bool {
+	return p.kind == kindDeclarativeStep && !p.resumed && !p.mig.Transactional
+}
+
 // declPlan is what the planning unit read.
 type declPlan struct {
 	led ledger
@@ -751,6 +765,11 @@ func (r *runner) declarativeSession(ctx context.Context) {
 	for i, p := range pending {
 		versions[i] = p.version
 	}
+	for _, p := range pending {
+		if p.verifiesParent() {
+			versions = append(versions, d.byRef[p.parentRef])
+		}
+	}
 	if !r.references(ctx, versions) {
 		return
 	}
@@ -761,6 +780,15 @@ func (r *runner) declarativeSession(ctx context.Context) {
 			p.parent = &h
 		}
 		parent = pending[i].version.ref.hash()
+	}
+	for _, p := range pending {
+		if pv := d.byRef[p.parentRef]; p.verifiesParent() && pv.ref.hash() != *p.parent {
+			r.res.Mismatch = driftResult(pv.Ref, pv.ref, pl.live)
+			r.refuse(RunError{File: p.display, Code: CodeSetupMismatch, Message: fmt.Sprintf(
+				"step %s cannot run in one transaction, so it starts only when the database has the hash of its parent %s's reference schema, and it does not: the server's setup makes the scratch database differ from this one (see mismatch: how the database differs from the reference schema), so the step would not produce its reference either; nothing was applied",
+				p.display, pv.Ref)})
+			return
+		}
 	}
 
 	if !pl.led.exists || !pl.baseTable || adopt != nil || pl.empty {
@@ -829,7 +857,7 @@ func (r *runner) declarativeSession(ctx context.Context) {
 		r.afterStep, r.afterProgress = nil, nil
 		var mismatch *hashMismatch
 		if errors.As(err, &mismatch) {
-			r.stepMismatch(ctx, p)
+			r.stepMismatch(ctx, p, mismatch.cat)
 		}
 		r.renameFile(p.mig.Name, p.display)
 		step.DurationMs = time.Since(begin).Milliseconds()
@@ -1000,7 +1028,7 @@ func (r *runner) resumeCheck(p declPending, base *baselineRecord, live *catalog)
 	case lh == p.version.ref.hash():
 		return resumeSettle
 	case prog != nil && prog.mismatch && lh == prog.hash:
-		r.refuseMismatch(p, p.done, live, base)
+		r.refuseMismatch(p, p.done, live, base, live)
 		return resumeRefused
 	case parent != nil && lh == *parent:
 		return resumeRestart
@@ -1164,7 +1192,10 @@ func (r *runner) refuseAdoption(msg string, live *catalog) {
 // hashMismatch is the error of a unit that found the schema without the hash it needs:
 // a step whose statements all ran without producing its version's schema, or a schema
 // that changed while the run started.
-type hashMismatch struct{}
+type hashMismatch struct {
+	// cat is the catalog read, when a step's own transaction read it.
+	cat *catalog
+}
 
 func (*hashMismatch) Error() string { return "schema: the schema does not have the hash it should" }
 
@@ -1172,7 +1203,7 @@ func (*hashMismatch) Error() string { return "schema: the schema does not have t
 // version's schema. A transactional step was rolled back; a step that runs statement by
 // statement stays partly applied, and the ledger records that its statements all ran
 // without producing the hash, so every later run refuses the same way (resumeCheck).
-func (r *runner) stepMismatch(ctx context.Context, p declPending) {
+func (r *runner) stepMismatch(ctx context.Context, p declPending, stepCat *catalog) {
 	n := len(p.mig.Statements)
 	var live *catalog
 	var base *baselineRecord
@@ -1196,12 +1227,13 @@ func (r *runner) stepMismatch(ctx context.Context, p declPending) {
 	}); err != nil {
 		return
 	}
-	r.refuseMismatch(p, n, live, base)
+	r.refuseMismatch(p, n, live, base, cmp.Or(stepCat, live))
 }
 
 // refuseMismatch refuses step p, whose done statements ran without producing its
-// version's schema, with the live hash and the difference from the schema before it.
-func (r *runner) refuseMismatch(p declPending, done int, live *catalog, base *baselineRecord) {
+// version's schema, with the live hash, the difference from the schema before it and
+// how stepCat, the schema the statements left, differs from the reference.
+func (r *runner) refuseMismatch(p declPending, done int, live *catalog, base *baselineRecord, stepCat *catalog) {
 	n, v := len(p.mig.Statements), p.version
 	lh := live.hash()
 	r.res.Lineage.Live = &lh
@@ -1219,6 +1251,8 @@ func (r *runner) refuseMismatch(p declPending, done int, live *catalog, base *ba
 	} else {
 		msg = fmt.Sprintf("%s does not produce version %s's schema: after all %d statements the schema does not have the hash of the version's reference schema, so the step stays partly applied at statement %d of %d and is not recorded as applied", what, v.Ref, n, done, n)
 	}
+	r.res.Mismatch = driftResult(v.Ref, v.ref, stepCat)
+	msg += " (see mismatch: how the schema the statements left differs from the reference schema)"
 	if base != nil && base.hash != lh {
 		r.res.Drift = driftResult(base.version, base.cat, live)
 		if !p.mig.Transactional {
@@ -1321,7 +1355,7 @@ func (r *runner) recordVersion(ctx context.Context, v *declVersion) error {
 		return err
 	}
 	if cat.hash() != v.ref.hash() {
-		return &hashMismatch{}
+		return &hashMismatch{cat: cat}
 	}
 	return r.writeBaseline(ctx, v.Ref, cat)
 }

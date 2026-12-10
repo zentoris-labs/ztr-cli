@@ -118,7 +118,73 @@ func createScratchQuery(major int) string {
 		WHEN 'i' THEN pg_catalog.format(' LOCALE_PROVIDER icu ICU_LOCALE %L', daticulocale)
 		ELSE ' LOCALE_PROVIDER libc' END`
 	}
+	base += ` OPERATOR(pg_catalog.||) pg_catalog.format(' OWNER %I', pg_catalog.pg_get_userbyid(datdba))`
 	return `SELECT ` + base + ` FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()`
+}
+
+// scratchRefusal is a reason, found before the scratch database exists, that the run's
+// role cannot build a reference schema.
+type scratchRefusal struct {
+	code, msg string
+}
+
+func (e *scratchRefusal) Error() string { return "schema: " + e.msg }
+
+// scratchPreflight reads whether the run's role may create a database (CREATEDB) and
+// give it the live database's owner: a member of it, one that may SET ROLE to it on 16+.
+func (r *runner) scratchPreflight(ctx context.Context, major int) error {
+	priv := "MEMBER"
+	if major >= 16 {
+		priv = "SET"
+	}
+	rows, err := r.query(ctx, `SELECT r.rolsuper OR r.rolcreatedb, pg_catalog.pg_has_role(d.datdba, $1)
+FROM pg_catalog.pg_database d, pg_catalog.pg_roles r
+WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database() AND r.rolname OPERATOR(pg_catalog.=) CURRENT_USER`, priv)
+	switch {
+	case err != nil:
+		return err
+	case len(rows) != 1:
+		return runnerErrorf("the run's role or database is not in the catalog")
+	case rows[0][0] != "t":
+		return &scratchRefusal{CodeNoCreateDB, "the run's role cannot create a database: it needs CREATEDB to build each version's reference schema on a scratch database before it changes this one; grant it with ALTER ROLE ... CREATEDB"}
+	case rows[0][1] != "t":
+		return &scratchRefusal{CodeNotOwnerMember, "the run's role cannot create a database owned by this database's owner, which the scratch database needs so that the reference schema renders owners as this database does; grant the owner role to the run's role, or run as the owner"}
+	}
+	return nil
+}
+
+// copySettings gives scratch database name the defaults this database has for every
+// role and for the session's role (pg_db_role_setting), set FROM CURRENT so a list keeps its items.
+func (r *runner) copySettings(ctx context.Context, name string) error {
+	rows, err := r.query(ctx, `SELECT s.setrole OPERATOR(pg_catalog.<>) 0, c.cfg FROM pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) AS c(cfg)
+WHERE s.setdatabase OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
+AND s.setrole OPERATOR(pg_catalog.=) ANY (ARRAY[0::pg_catalog.oid, (SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) SESSION_USER)])
+ORDER BY 1, 2`)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		setting, value, _ := strings.Cut(row[1], "=")
+		target := "DATABASE " + quoteIdent(name)
+		if row[0] == "t" {
+			target = "ROLE SESSION_USER IN DATABASE " + quoteIdent(name)
+		}
+		err := r.inTx(ctx, func() error {
+			if err := r.exec(ctx, `SELECT pg_catalog.set_config($1, $2, true)`, setting, value); err != nil {
+				return err
+			}
+			return r.exec(ctx, "ALTER "+target+" SET "+quoteIdent(setting)+" FROM CURRENT")
+		})
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && ctx.Err() == nil && (pgErr.Code == "42501" || pgErr.Code == "55P02") {
+			r.logf("the scratch database does not get this database's default for %s: the run's role cannot set it (SQLSTATE %s)", boundObject(setting), pgErr.Code)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // declaredError is a statement of a declared schema that failed on the scratch database.
@@ -151,8 +217,12 @@ func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 		var pgErr *pgconn.PgError
 		var decl *declaredError
 		var changed *settingChanged
+		var pre *scratchRefusal
 		switch {
 		case err == nil:
+		case errors.As(err, &pre):
+			r.refuse(RunError{Code: pre.code, Message: pre.msg})
+			return false
 		case errors.As(err, &changed):
 			r.refuse(RunError{File: declaredName(changed.ref), Code: CodeDeclaredFailed,
 				Message: fmt.Sprintf("replaying version %s's declared schema changed a session setting the replay pins (search_path, TimeZone, DateStyle or check_function_bodies), so its reference schema cannot be trusted; a function the declared schema runs while creating an object must not change them", changed.ref)})
@@ -203,6 +273,9 @@ func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, 
 		if err != nil {
 			return runnerErrorf("the server version is unreadable")
 		}
+		if err := r.scratchPreflight(ctx, num/10000); err != nil {
+			return err
+		}
 		rows, err = r.query(ctx, createScratchQuery(num/10000), name)
 		if err != nil {
 			return err
@@ -212,7 +285,7 @@ func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, 
 			return err
 		}
 		created = true
-		return nil
+		return r.copySettings(ctx, name)
 	}); err != nil {
 		return nil, err
 	}

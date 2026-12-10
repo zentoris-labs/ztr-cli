@@ -41,6 +41,15 @@ const (
 	// run needs a reference schema of; File is "declared:" and the version. The verdict is
 	// refused and nothing was applied; run again with that version's declared schema.
 	CodeDeclaredMissing = "declared-missing"
+	// CodeNotOwnerMember: the run's role may not create a database owned by the
+	// database's owner, which the scratch database a reference schema is built on needs.
+	// The verdict is refused and nothing was applied.
+	CodeNotOwnerMember = "not-owner-member"
+	// CodeSetupMismatch: before a step that cannot run in one transaction, the reference
+	// schema of its parent, built on this server, does not have the database's hash: the
+	// server's setup, not the step, makes them differ. The verdict is refused and the step
+	// was not started; Result.Mismatch shows the rows that differ.
+	CodeSetupMismatch = "setup-mismatch"
 )
 
 // RunError is one error of a migration run. It never carries text the database server

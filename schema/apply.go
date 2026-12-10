@@ -154,6 +154,11 @@ type Result struct {
 	// Drift is the difference between the database and a schema a declarative run
 	// knows (DriftResult.Baseline), when it refused the schema it found.
 	Drift *DriftResult `json:"drift,omitempty"`
+	// Mismatch is, when a declarative run refused a schema that does not have a
+	// reference schema's hash (CodeStepMismatch, CodeSetupMismatch), how the database
+	// differs from that reference (DriftResult.Baseline is its version): "added" rows only
+	// the database has, "removed" rows only the reference has.
+	Mismatch *DriftResult `json:"mismatch,omitempty"`
 	// Recorded lists, for a declarative run, the versions whose catalog hash the run
 	// found or recorded on this database, in the order it did: the version an adoption
 	// recorded, each step it applied and the version it found the database at when

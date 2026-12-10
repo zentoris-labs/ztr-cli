@@ -780,7 +780,7 @@ func TestDeclarativeResumeRunsEachStatementOnce(t *testing.T) {
 		"INSERT INTO public.orders VALUES (2, 'b')",
 	}
 	in := DeclarativeInput{Target: "v2n", Versions: []DeclarativeVersion{
-		{Ref: "v1", DeclaredHash: declared("v1"), Step: stmts(declV1)},
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: createScript(declV1), Step: stmts(declV1)},
 		{Ref: "v2n", Parent: "v1", DeclaredHash: declared("v2n"), Declared: createScript(declV1, step[1:2]), Step: stmts(step)},
 	}}
 	for _, crashAfter := range []int{1, 2} {

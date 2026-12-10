@@ -203,13 +203,17 @@
 // A version is identified by its declared hash, which the run compares but never
 // computes, and carries no catalog hash: the catalog hash of a version is a fact of each
 // database, which the run records there and reports. "declared" is required for the
-// target and for every version whose step the run applies. Its statements replay before
+// target, for every version whose step the run applies and for the parent of such a step
+// that cannot run in one transaction; sending it for the version "recorded" last reported
+// for the database and every version after it, up to the target, always suffices. Its statements replay before
 // any approval, so they may only be CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in
 // the owned namespaces, an unqualified name being in public, and a materialized view is
 // declared WITH NO DATA; a role, database, tablespace, setting, data or a query refuses
 // the input before the run connects. The Result adds "lineage"
 // (where the database was found), "recorded" (each version whose catalog hash the run
-// found or recorded on the database) and, for drift, "drift":
+// found or recorded on the database), for drift "drift", and for a schema that does not
+// match a reference schema "mismatch" (the same shape as "drift", its baseline the
+// reference's version):
 //
 //	"lineage": {"live": {"algorithm": 1, "serverMajor": 17, "digest": "sha256:<hex>"},
 //	            "match": "target | ancestor | descendant | diverged | none | empty | resuming",
@@ -223,6 +227,7 @@
 // An error a caller may act on carries a "code": "step-mismatch" (CodeStepMismatch),
 // "no-createdb" (CodeNoCreateDB), "declared-failed" (CodeDeclaredFailed) or
 // "declared-missing" (CodeDeclaredMissing, whose "file" names the version to send
-// "declared" for), each with the verdict refused, besides "other-server"
+// "declared" for), "not-owner-member" (CodeNotOwnerMember) or "setup-mismatch"
+// (CodeSetupMismatch), each with the verdict refused, besides "other-server"
 // (CodeOtherServer).
 package schema

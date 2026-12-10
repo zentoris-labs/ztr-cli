@@ -90,10 +90,18 @@ TargetCatalog (rows of the target)       removed
 - A run that applies a step costs one scratch database per distinct declared schema it
   verifies (CREATE DATABASE, a replay and a catalog read); a run with nothing pending
   costs nothing extra.
-- A role without `CREATEDB`, or a server that does not admit the role to the scratch
-  database, cannot apply steps; there is no fallback that verifies in place.
-- The scratch database does not inherit `ALTER DATABASE ... SET` defaults of the database;
-  settings beyond the pinned ones that change how DDL renders must not be set there.
+- A role without `CREATEDB`, one that is not a member of the database's owner (the
+  scratch database is created with that owner, so owners render alike), or a server that
+  does not admit the role to the scratch database, cannot apply steps; there is no
+  fallback that verifies in place.
+- The scratch database gets the database's `ALTER DATABASE ... SET` defaults and those of
+  `ALTER ROLE <run's role> IN DATABASE ... SET`, copied `FROM CURRENT`; one the run's
+  role may not set is logged and left out.
+- A server-setup difference the copy does not cover (objects copied from `template1`
+  into an owned namespace, a changed run role) shows as a mismatch: the result's
+  `mismatch` lists the rows that differ from the reference, and before a step that cannot
+  run in one transaction the run builds the parent's reference too and refuses with
+  `setup-mismatch` instead of starting the step.
 - A step that cannot run in one transaction is still verified, but a mismatch leaves it
   partly applied, as before.
 - The reference replay runs the declared DDL on the database's server as the run's role,
