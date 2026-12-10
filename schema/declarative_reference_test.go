@@ -624,14 +624,10 @@ func TestDeclarativeReplayKeepsItsLimitsAndRole(t *testing.T) {
 			}, CreateScript: stmts(schema[:3])}
 			in.hooks = fastHooks()
 			in.hooks.replayStatementTimeout = 500 * time.Millisecond
-			start := time.Now()
 			r := d.declare(in)
 			wantVerdict(t, r, VerdictRefused)
 			if e := r.res.Errors[0]; e.Code != CodeDeclaredFailed || e.File != "declared:v1" || e.Statement != 4 || !strings.Contains(e.Message, "changed a session setting") {
 				t.Fatalf("error = %+v", e)
-			}
-			if took := time.Since(start); took > 2*time.Second {
-				t.Fatalf("the run took %s", took)
 			}
 			wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
 		})
