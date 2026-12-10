@@ -187,8 +187,8 @@ type declarative struct {
 	// chain is the target's line, oldest first, as far back as the input reaches.
 	chain  []*declVersion
 	create parsedStep
-	// refs holds the reference schemas built so far, by declared hash.
-	refs map[DeclaredHash]*catalog
+	// refs holds the reference schemas built so far, by declared hash and declared text.
+	refs map[refKey]*catalog
 }
 
 type declVersion struct {
@@ -247,7 +247,7 @@ type parsedStep struct {
 // statement, on a scratch database of the same server, created from template0 with the
 // database's encoding and locale and named by a fixed prefix and the database's OID, and
 // reads its hash; the scratch database is dropped again, and any an earlier run left is
-// removed when the next run starts. A reference is built once per declared hash, and not
+// removed when the next run starts. A reference is built once per declared text, and not
 // at all when nothing is pending. The run's role needs CREATEDB for it; without it the
 // run is refused with CodeNoCreateDB, and a declared schema that fails on the scratch
 // database with CodeDeclaredFailed, both before anything was applied.
@@ -332,7 +332,7 @@ func (r *runner) validateDeclarative() bool {
 		return false
 	}
 	d.byRef = map[string]*declVersion{}
-	d.refs = map[DeclaredHash]*catalog{}
+	d.refs = map[refKey]*catalog{}
 	badRefs, badHashes := 0, 0
 	for _, v := range in.Versions {
 		if !refPattern.MatchString(v.Ref) || (v.Parent != "" && !refPattern.MatchString(v.Parent)) {
@@ -395,7 +395,7 @@ func (r *runner) validateDeclarative() bool {
 		v.declared = declared
 	}
 	if d.target.Declared == nil {
-		errs = append(errs, RunError{Message: "the target's declared schema is missing; the run verifies every step against it"})
+		errs = append(errs, RunError{File: declaredName(d.target.Ref), Code: CodeDeclaredMissing, Message: "the target's declared schema is missing; the run verifies every step against it"})
 	}
 	create, msg := parseStep(in.CreateScript)
 	if msg != "" {
@@ -417,6 +417,17 @@ func sortedRefs(byRef map[string]*declVersion) []string {
 	}
 	slices.Sort(refs)
 	return refs
+}
+
+// refKey identifies a reference schema: a declared hash and the digest of the declared
+// statements, so two versions share one only when they declare the same text.
+type refKey struct {
+	hash    DeclaredHash
+	content string
+}
+
+func (v *declVersion) refKey() refKey {
+	return refKey{v.DeclaredHash, statementsDigest(v.declared)}
 }
 
 // declaredName names a version's declared schema in an error.

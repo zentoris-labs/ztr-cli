@@ -137,13 +137,14 @@ func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 		if v.ref != nil {
 			continue
 		}
-		if c := r.decl.refs[v.DeclaredHash]; c != nil {
+		if v.Declared == nil {
+			r.refuse(RunError{File: declaredName(v.Ref), Code: CodeDeclaredMissing,
+				Message: fmt.Sprintf("the input does not hold version %s's declared schema, which the run needs to build the version's reference schema", v.Ref)})
+			return false
+		}
+		if c := r.decl.refs[v.refKey()]; c != nil {
 			v.ref = c
 			continue
-		}
-		if v.Declared == nil {
-			r.refuse(RunError{File: v.Ref, Message: fmt.Sprintf("the input does not hold version %s's declared schema, which the run needs to verify the version's step", v.Ref)})
-			return false
 		}
 		begin := time.Now()
 		c, err := r.buildReference(ctx, v)
@@ -171,7 +172,7 @@ func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 			return false
 		}
 		v.ref = c
-		r.decl.refs[v.DeclaredHash] = c
+		r.decl.refs[v.refKey()] = c
 		r.logf("built the reference schema of %s on a scratch database: %d statements in %dms", v.Ref, len(v.declared), time.Since(begin).Milliseconds())
 	}
 	return true

@@ -37,6 +37,10 @@ const (
 	// scratch database, so its reference schema could not be built. The error carries
 	// the statement and its SQLSTATE. The verdict is refused and nothing was applied.
 	CodeDeclaredFailed = "declared-failed"
+	// CodeDeclaredMissing: the input does not hold the declared schema of a version the
+	// run needs a reference schema of; File is "declared:" and the version. The verdict is
+	// refused and nothing was applied; run again with that version's declared schema.
+	CodeDeclaredMissing = "declared-missing"
 )
 
 // RunError is one error of a migration run. It never carries text the database server

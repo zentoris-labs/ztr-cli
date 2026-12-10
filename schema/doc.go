@@ -221,6 +221,8 @@
 //	          "omitted": 0}
 //
 // An error a caller may act on carries a "code": "step-mismatch" (CodeStepMismatch),
-// "no-createdb" (CodeNoCreateDB) or "declared-failed" (CodeDeclaredFailed), each with the
-// verdict refused, besides "other-server" (CodeOtherServer).
+// "no-createdb" (CodeNoCreateDB), "declared-failed" (CodeDeclaredFailed) or
+// "declared-missing" (CodeDeclaredMissing, whose "file" names the version to send
+// "declared" for), each with the verdict refused, besides "other-server"
+// (CodeOtherServer).
 package schema

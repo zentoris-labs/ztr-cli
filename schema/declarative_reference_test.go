@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	neturl "net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -359,4 +360,43 @@ func TestDeclarativeReplayThatChangesAPinnedSettingRefuses(t *testing.T) {
 		t.Fatal("the create script ran")
 	}
 	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+}
+
+func TestDeclarativeMissingDeclaredSchemaNamesTheVersion(t *testing.T) {
+	f := fixture(t)
+	d := newTestDB(t)
+	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+	in := f.input("v3")
+	in.Versions[1].Declared = nil // v2, which runs before the target
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	if e := r.res.Errors[0]; e.Code != CodeDeclaredMissing || e.File != "declared:v2" {
+		t.Fatalf("error = %+v", e)
+	}
+	in.Versions[1].Declared, in.Versions[2].Declared = createScript(declV1, declV2), nil
+	r = d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	if e := r.res.Errors[0]; e.Code != CodeDeclaredMissing || e.File != "declared:v3" {
+		t.Fatalf("error = %+v", e)
+	}
+	wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 1"})
+}
+
+func TestDeclarativeReferenceIsSharedOnlyByTheSameDeclaredText(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	a := []string{"CREATE TABLE public.a (id int)"}
+	b := []string{"CREATE TABLE public.b (id int)"}
+	// x and y carry one declared hash but declare different text: each gets its own reference.
+	in := DeclarativeInput{Target: "y", Versions: []DeclarativeVersion{
+		{Ref: "v0", DeclaredHash: declared("v0"), Declared: []string{}, Step: stmts(nil)},
+		{Ref: "x", Parent: "v0", DeclaredHash: declared("xy"), Declared: a, Step: stmts(a)},
+		{Ref: "y", Parent: "x", DeclaredHash: declared("xy"), Declared: append(slices.Clone(a), b...), Step: stmts(b)},
+	}, CreateScript: stmts(nil)}
+	v0 := in
+	v0.Target, v0.Versions = "v0", in.Versions[:1]
+	wantVerdict(t, d.declare(v0), VerdictApplied)
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictApplied)
+	wantEqual(t, "steps", stepNames(r.res.Steps), []string{"x", "y"})
 }
