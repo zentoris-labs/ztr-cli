@@ -54,6 +54,10 @@ func pinSettings(ctx context.Context, c *pgconn.PgConn) error {
 // scratchDropTimeout bounds dropping a scratch database after the run's context ended.
 const scratchDropTimeout = 30 * time.Second
 
+// replayStatementTimeout bounds each statement of a declared schema's replay: a function
+// the server runs while creating an object must not hold the run.
+const replayStatementTimeout = time.Minute
+
 // sweepScratch drops earlier runs' scratch databases; the held run lock means none is in use.
 func (r *runner) sweepScratch(ctx context.Context) error {
 	rows, err := r.query(ctx, `SELECT oid::pg_catalog.text FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()`)
@@ -68,6 +72,15 @@ AND datdba OPERATOR(pg_catalog.=) (SELECT datdba FROM pg_catalog.pg_database WHE
 ORDER BY 1`, r.scratchPrefix)
 	if err != nil {
 		return err
+	}
+	others, err := r.query(ctx, `SELECT pg_catalog.string_agg(datname::pg_catalog.text, ', ' ORDER BY datname) FROM pg_catalog.pg_database
+WHERE datname::pg_catalog.text OPERATOR(pg_catalog.~) ('^' OPERATOR(pg_catalog.||) $1 OPERATOR(pg_catalog.||) '[0-9a-f]{12}$')
+AND datdba OPERATOR(pg_catalog.<>) (SELECT datdba FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database())`, r.scratchPrefix)
+	if err != nil {
+		return err
+	}
+	if others[0][0] != "" {
+		r.logf("scratch databases of this database owned by another role, which the run does not remove: %s", others[0][0])
 	}
 	for _, row := range rows {
 		if _, _, err := execParams(ctx, r.pc, dropScratch(row[0])); err != nil {
@@ -253,6 +266,12 @@ func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 			e.Message = fmt.Sprintf("a statement of version %s's declared schema waited longer than the run's lock_timeout on the scratch database; run again", decl.ref)
 			r.fail(e)
 			return false
+		case errors.As(err, &decl) && errors.As(err, &pgErr) && pgErr.Code == "57014" && ctx.Err() == nil:
+			e := filterError(decl.err, declaredName(decl.ref), decl.stmt)
+			e.Code = CodeDeclaredFailed
+			e.Message = fmt.Sprintf("a statement of version %s's declared schema ran longer than a declared statement may on the scratch database, so its reference schema cannot be built; creating an object of a declared schema runs no lasting work", decl.ref)
+			r.refuse(e)
+			return false
 		case errors.As(err, &decl) && errors.As(err, &pgErr) && ctx.Err() == nil:
 			e := filterError(decl.err, declaredName(decl.ref), decl.stmt)
 			e.Code = CodeDeclaredFailed
@@ -362,9 +381,12 @@ func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, 
 	if err != nil {
 		return nil, err
 	}
-	// The run's own limits, as a statement of a step without limits of its own runs under.
-	if _, err := query(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1, false), pg_catalog.set_config('statement_timeout', '0', false)`,
-		strconv.FormatInt(r.lockTimeout.Milliseconds(), 10)); err != nil {
+	limit := replayStatementTimeout
+	if h := r.in.hooks; h != nil && h.replayStatementTimeout > 0 {
+		limit = h.replayStatementTimeout
+	}
+	if _, err := query(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1, false), pg_catalog.set_config('statement_timeout', $2, false)`,
+		strconv.FormatInt(r.lockTimeout.Milliseconds(), 10), strconv.FormatInt(limit.Milliseconds(), 10)); err != nil {
 		return nil, err
 	}
 	// One transaction, rolled back: what a declared function does beyond the scratch

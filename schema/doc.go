@@ -209,11 +209,23 @@
 // any approval, so they may only be CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in
 // the owned namespaces, an unqualified name being in public, and a materialized view is
 // declared WITH NO DATA; a role, database, tablespace, setting, data or a query refuses
-// the input before the run connects. They replay in one transaction that is rolled back
-// after the reference is read, so what a declared function does beyond the scratch
-// database while the server creates an object is undone: CREATE INDEX CONCURRENTLY
-// replays as CREATE INDEX, another statement that cannot run in a transaction refuses the
-// input, and an enum label a statement adds cannot be used by a later one. The Result adds "lineage"
+// the input before the run connects. CREATE EXTENSION may create only btree_gin,
+// btree_gist, citext, cube, dict_int, fuzzystrmatch, hstore, intarray, isn, lo, ltree,
+// pg_trgm, pgcrypto, plpgsql, seg, tablefunc, tsm_system_rows, tsm_system_time, unaccent
+// and uuid-ossp: the extensions PostgreSQL ships marked trusted, but tcn. The server runs
+// a declared function while it creates a generated column, an index expression or
+// predicate, a partition key or bound, a column ADD COLUMN adds with a default (its own
+// or its domain's), an added CHECK constraint or ALTER COLUMN ... TYPE ... USING (not
+// for a CHECK or default in CREATE TABLE, SET DEFAULT, a domain, a view or a materialized
+// view WITH NO DATA). So the statements replay in one transaction that is rolled back
+// after the reference is read, each under the run's lock_timeout and a statement_timeout
+// of a minute: a role, another database's settings or a grant such a function makes is
+// undone. CREATE INDEX CONCURRENTLY replays as CREATE INDEX, another statement that
+// cannot run in a transaction refuses the input, and an enum label a statement adds
+// cannot be used by a later one. What is left is availability: such a function can
+// cancel or terminate the sessions of the roles whose privileges the run's role has
+// (the database owner's) before any approval, as an additive step applied without
+// approval can; under a superuser it can also reach the server's files and programs. The Result adds "lineage"
 // (where the database was found), "recorded" (each version whose catalog hash the run
 // found or recorded on the database), for drift "drift", and for a schema that does not
 // match a reference schema "mismatch" (the same shape as "drift", its baseline the
@@ -235,5 +247,6 @@
 // (CodeScratchNoConnect), "scratch-rejected" (CodeScratchRejected) or "setup-mismatch"
 // (CodeSetupMismatch), each with the verdict refused, besides "other-server"
 // (CodeOtherServer). A declared statement that waits longer than the run's lock_timeout
-// on the scratch database fails the run without a code; running again may succeed.
+// on the scratch database fails the run without a code; running again may succeed. One
+// that runs longer than its minute is refused with "declared-failed".
 package schema

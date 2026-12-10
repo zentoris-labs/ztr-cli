@@ -62,18 +62,37 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    pinned `search_path`). Databases, roles, tablespaces, `ALTER SYSTEM`, settings,
    transaction control, `COPY`, `DO`, `CALL`, `LOAD`, data statements, anything the
    destructive rules match, `CREATE TABLE ... AS` and a materialized view without
-   `WITH NO DATA` (whose query would run) refuse the input before the run connects. A
-   check of the text cannot see into a function the server runs while it creates an
-   object (an added column's default, a partition bound), and an immutable function may
-   call a volatile one. So the replay runs in one transaction, the reference is read
-   inside it, and it is rolled back: a role, another database's settings or a grant such
-   a function makes is undone. `CREATE INDEX CONCURRENTLY` replays as `CREATE INDEX`
-   (the same index); another statement that cannot run in a transaction refuses the
-   input, and an enum label `ALTER TYPE ... ADD VALUE` adds cannot be used by a later
-   declared statement. The run also checks that the pinned settings still hold before it
-   reads the reference. What such a function does outside the transaction is not undone:
-   that needs a privilege the run's role should not hold, such as superuser (`COPY ... TO
-   PROGRAM`, or an extension that opens its own connection).
+   `WITH NO DATA` (whose query would run) refuse the input before the run connects.
+   `CREATE EXTENSION` may create only an extension PostgreSQL ships marked trusted that
+   keeps to its database: `btree_gin`, `btree_gist`, `citext`, `cube`, `dict_int`,
+   `fuzzystrmatch`, `hstore`, `intarray`, `isn`, `lo`, `ltree`, `pg_trgm`, `pgcrypto`,
+   `plpgsql`, `seg`, `tablefunc`, `tsm_system_rows`, `tsm_system_time`, `unaccent` and
+   `uuid-ossp` (not `tcn`, which sends notifications); any other (`dblink`,
+   `postgres_fdw`, `file_fdw`, `adminpack`, an untrusted language) refuses the input.
+
+   A check of the text cannot see into a function, and an immutable function may call a
+   volatile one. The server runs a function while it creates an object for a generated
+   column, an index expression or predicate, a partition key, a `LIST` or `RANGE`
+   partition bound, a column `ALTER TABLE ... ADD COLUMN` adds with a default (its own
+   or its domain's), `ALTER TABLE ... ADD CONSTRAINT ... CHECK` and `ALTER COLUMN ...
+   TYPE ... USING`; it does not for a `CHECK` or a default in `CREATE TABLE`, `SET
+   DEFAULT`, a domain's `CHECK` or default as such, a view or a materialized view
+   `WITH NO DATA`. So the replay runs in one transaction, the reference is read inside
+   it, and it is rolled back: a role, another database's settings or a grant such a
+   function makes is undone. `CREATE INDEX CONCURRENTLY` replays as `CREATE INDEX` (the
+   same index); another statement that cannot run in a transaction refuses the input,
+   and an enum label `ALTER TYPE ... ADD VALUE` adds cannot be used by a later declared
+   statement. Each replayed statement runs under the run's `lock_timeout` and a
+   `statement_timeout` of one minute, and the run checks that the pinned settings still
+   hold before it reads the reference.
+
+   The risk left is availability: during the reference build, which comes before any
+   approval, such a function can cancel or terminate the sessions of any role whose
+   privileges the run's role has (the database owner's, the application's when it is
+   the same role), which no rollback undoes. An additive step the run applies without
+   approval has the same exposure. A run whose role is a superuser also lets such a
+   function reach the server's files and programs (`COPY ... TO PROGRAM`), as any step
+   it applies could; run as the database owner, not a superuser.
 
 7. **The result reports the catalog hash per version.** `Result.Recorded` lists each
    version whose catalog hash the run found or recorded on the database. New
@@ -83,7 +102,8 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    denied), `scratch-rejected` (`pg_hba.conf` or authentication rejects the connection),
    `declared-missing`, `declared-failed` (a declared statement failed on the scratch
    database) and `setup-mismatch`. The replay runs under the run's `lock_timeout`; a
-   declared statement that waits longer fails the run, which may be run again.
+   declared statement that waits longer fails the run, which may be run again; one that
+   runs longer than a minute is refused with `declared-failed`.
 
 The input change, old and new:
 
@@ -120,5 +140,8 @@ TargetCatalog (rows of the target)       removed
 - A step that cannot run in one transaction is still verified, but a mismatch leaves it
   partly applied, as before.
 - The reference replay runs the declared DDL on the database's server as the run's role,
-  so a declared statement that does work at creation (a materialized view with data)
-  costs that work there.
+  so a declared statement that does work at creation costs that work there, at most a
+  minute a statement.
+- A database of the scratch name pattern owned by another role (one an earlier run
+  created as itself, before scratch databases took the database's owner) is not
+  removed; each run logs the names of those it finds.

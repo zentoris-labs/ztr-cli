@@ -3,6 +3,8 @@ package schema
 import (
 	"cmp"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -196,7 +198,10 @@ func (s declaredScope) createRefusal(w words) string {
 		}
 		return ""
 	case kind == "EXTENSION":
-		_, j := w.name(w.skip(i+1, "IF", "NOT", "EXISTS"))
+		name, j := w.name(w.skip(i+1, "IF", "NOT", "EXISTS"))
+		if !declaredExtensions[name] {
+			return "CREATE EXTENSION " + strings.ReplaceAll(name, "\x00", ".") + " is not one a declared schema may create; it may create " + strings.Join(slices.Sorted(maps.Keys(declaredExtensions)), ", ")
+		}
 		if k := w.find(j, "SCHEMA"); k >= 0 {
 			if name, _ := w.name(k + 1); !s.namespace(name) {
 				return outside("schema", name)
@@ -207,6 +212,18 @@ func (s declaredScope) createRefusal(w words) string {
 		return ""
 	}
 	return "CREATE " + cmp.Or(kind, "...") + " does not create an object of the owned namespaces"
+}
+
+// declaredExtensions are the extensions a declared schema may create: those PostgreSQL
+// ships marked trusted, but tcn, which sends notifications. Each keeps to the database
+// it is created in; one that reaches beyond it (dblink, postgres_fdw, file_fdw, adminpack,
+// an untrusted language) could do so from the replay, which runs before any approval.
+var declaredExtensions = map[string]bool{
+	"btree_gin": true, "btree_gist": true, "citext": true, "cube": true, "dict_int": true,
+	"fuzzystrmatch": true, "hstore": true, "intarray": true, "isn": true, "lo": true,
+	"ltree": true, "pg_trgm": true, "pgcrypto": true, "plpgsql": true, "seg": true,
+	"tablefunc": true, "tsm_system_rows": true, "tsm_system_time": true, "unaccent": true,
+	"uuid-ossp": true,
 }
 
 // onTable checks the object named at i, then the table named after the top-level

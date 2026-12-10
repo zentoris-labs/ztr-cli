@@ -37,7 +37,11 @@ type DeclarativeVersion struct {
 	// none migration file, so its statements' SQL joined may not exceed MaxFileBytes, and it
 	// may hold only CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in the owned
 	// namespaces (an unqualified name is in public), with every materialized view WITH NO
-	// DATA, since it is replayed before any step is approved.
+	// DATA and only the extensions the package documentation lists, since it is replayed
+	// before any step is approved. It replays in one transaction that is rolled back; a
+	// function it declares that the server runs while creating an object (a generated
+	// column, a partition bound, an added column's default) can still cancel or terminate
+	// the sessions of the database owner's role then.
 	Declared []string `json:"declared,omitempty"`
 	// Step is the stored statement list that takes the parent's schema to this
 	// version's, in order, one SQL statement per entry. It is run as stored, never
@@ -252,15 +256,16 @@ type parsedStep struct {
 // statement in one transaction it rolls back, on a scratch database of the same server,
 // created from template0 with the database's encoding, locale and owner and its defaults
 // for every role and the run's role (ALTER DATABASE and ALTER ROLE ... IN DATABASE ...
-// SET), named by a fixed prefix
-// and the database's OID, and reads its hash under the run's lock_timeout; the scratch
+// SET), named by a fixed prefix and the database's OID, and reads its hash, each
+// statement under the run's lock_timeout and a statement_timeout of a minute; the scratch
 // database is dropped again, and any an earlier run left (a name of exactly that pattern
-// owned by the database's owner) is removed when the next run starts. A reference is built once
-// per declared text, and not at all when nothing is pending. The run's role needs
-// CREATEDB and membership in the database's owner for it; without them the run is
-// refused with CodeNoCreateDB or CodeNotOwnerMember, a run the scratch database does not
-// admit with CodeScratchNoConnect or CodeScratchRejected, and a declared schema that fails on
-// the scratch database with CodeDeclaredFailed, all before anything was applied. Before a
+// owned by the database's owner) is removed when the next run starts; one of the pattern
+// another role owns is kept, and the run logs its name. A reference is built once per
+// declared text, and not at all when nothing is pending. The run's role needs CREATEDB
+// and membership in the database's owner for it; without them the run is refused with
+// CodeNoCreateDB or CodeNotOwnerMember, a run the scratch database does not admit with
+// CodeScratchNoConnect or CodeScratchRejected, and a declared schema that fails on the
+// scratch database with CodeDeclaredFailed, all before anything was applied. Before a
 // step that cannot run in one transaction, the reference of its parent must have the
 // database's hash too; otherwise the server's setup, not the step, would make the step
 // mismatch where it cannot be rolled back, and the run is refused with CodeSetupMismatch

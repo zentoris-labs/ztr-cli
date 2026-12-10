@@ -117,6 +117,8 @@ type applyHooks struct {
 	// connects to it; connectScratch replaces how the run connects to it.
 	afterScratchCreate func(name string)
 	connectScratch     func(ctx context.Context, cfg *pgconn.Config) (*pgconn.PgConn, error)
+	// replayStatementTimeout replaces replayStatementTimeout.
+	replayStatementTimeout time.Duration
 }
 
 // defaultConcurrentLockTimeout bounds each lock wait of a concurrent index statement,

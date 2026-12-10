@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -190,6 +191,10 @@ func TestDeclarativeScratchDatabasesAreSweptByPrefix(t *testing.T) {
 	r := d.declare(f.input("v1"))
 	wantVerdict(t, r, VerdictApplied)
 	if !strings.Contains(r.log, "removed the scratch database "+orphan) {
+		t.Fatalf("log:\n%s", r.log)
+	}
+	// Named once, as a leftover the sweep keeps: the one of the pattern another role owns.
+	if want := "scratch databases of this database owned by another role, which the run does not remove: " + d.scratchPrefix() + "111111111111\n"; strings.Count(r.log, "owned by another role") != 1 || !strings.Contains(r.log, want) {
 		t.Fatalf("log:\n%s", r.log)
 	}
 	for name, what := range kept {
@@ -504,6 +509,30 @@ func TestDeclarativeDeclaredIndexBuiltConcurrentlyReplays(t *testing.T) {
 	if r.res.Verdict != VerdictApplied {
 		t.Fatalf("verdict %q, errors %v", r.res.Verdict, r.res.Errors)
 	}
+}
+
+func TestDeclarativeReplayStatementIsBounded(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	schema := []string{
+		"CREATE FUNCTION public.slow() RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT 1 FROM pg_catalog.pg_sleep(3) $$",
+		"CREATE TABLE public.t (id int)",
+		"ALTER TABLE public.t ADD COLUMN c int DEFAULT public.slow()",
+	}
+	in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema)},
+	}, CreateScript: stmts(schema)}
+	in.hooks = fastHooks()
+	in.hooks.replayStatementTimeout = 200 * time.Millisecond
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	if e := r.res.Errors[0]; e.Code != CodeDeclaredFailed || e.SQLState != "57014" || e.File != "declared:v1" || e.Statement != 3 || !strings.Contains(e.Message, "ran longer") {
+		t.Fatalf("error = %+v", e)
+	}
+	if d.exists("public.t") {
+		t.Fatal("the create script ran")
+	}
+	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
 }
 
 func TestDeclarativeReplayThatChangesAPinnedSettingRefuses(t *testing.T) {
