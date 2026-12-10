@@ -20,9 +20,7 @@ func (d *testDB) scratchPrefix() string {
 	return scratchPrefix + d.strings(`SELECT oid::text FROM pg_database WHERE datname = current_database()`)[0] + "_"
 }
 
-// trimLineage is a parent with one table and a target whose declared schema spells
-// TRIM(BOTH 'x' FROM s), with a step that swaps its arguments: btrim('x', s) trims s
-// out of 'x', which the server accepts and renders differently.
+// trimLineage's step swaps TRIM's arguments, which the server accepts and renders differently.
 func trimLineage() DeclarativeInput {
 	parent := []string{"CREATE TABLE public.a (id int)"}
 	return DeclarativeInput{Target: "t", Versions: []DeclarativeVersion{
@@ -77,8 +75,7 @@ func TestDeclarativePinsSessionSettings(t *testing.T) {
 	e := newCatalogEnv(t)
 	app, super := e.ownedDB()
 	d := &testDB{t: t, db: app, other: super}
-	// Defaults that would resolve the unqualified table elsewhere and read the constant
-	// as another instant.
+	// Defaults that would resolve the unqualified table elsewhere and read the constant as another instant.
 	mustExec(t, super, "CREATE SCHEMA elsewhere AUTHORIZATION "+e.app)
 	mustExec(t, super, "ALTER DATABASE "+currentDatabase(t, super)+" SET search_path = elsewhere")
 	mustExec(t, e.admin, "ALTER ROLE "+e.app+" SET TimeZone = 'Asia/Tokyo'")
@@ -216,12 +213,14 @@ func TestDeclarativeReferenceKeepsTheDatabaseEncodingAndLocale(t *testing.T) {
 	for _, c := range []struct{ name, options, encoding string }{
 		{"libc", "ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'", "LATIN1"},
 		{"icu", "ENCODING 'UTF8' LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C.UTF-8'", "UTF8"},
+		{"icu-rules", "ENCODING 'UTF8' LOCALE_PROVIDER icu ICU_LOCALE 'en-US' ICU_RULES '&a < g' LOCALE 'C.UTF-8'", "UTF8"},
 		{"builtin", "ENCODING 'UTF8' LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8' LOCALE 'C.UTF-8'", "UTF8"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			d := newTestDB(t)
-			if c.name == "builtin" && mustHash(t, d.db, nil).ServerMajor < 17 {
-				t.Skip("the builtin locale provider needs PostgreSQL 17")
+			major := mustHash(t, d.db, nil).ServerMajor
+			if min := map[string]int{"icu": 15, "icu-rules": 16, "builtin": 17}[c.name]; major < min {
+				t.Skipf("the %s locale provider needs PostgreSQL %d", c.name, min)
 			}
 			name := "ztr_locale_" + randomHex(6)
 			if _, err := d.admin.Exec("CREATE DATABASE " + name + " TEMPLATE template0 " + c.options); err != nil {

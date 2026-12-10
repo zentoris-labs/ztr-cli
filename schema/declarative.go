@@ -1295,9 +1295,7 @@ func textArray(items []string) string {
 	return "{" + strings.Join(quoted, ",") + "}"
 }
 
-// recordVersion runs in the transaction that records a step as applied: it returns a
-// hashMismatch unless the schema now has the hash of version v's reference schema, and
-// records v's catalog as the baseline.
+// recordVersion records v's catalog as the baseline, or returns a hashMismatch when it is not v's reference.
 func (r *runner) recordVersion(ctx context.Context, v *declVersion) error {
 	cat, err := readCatalog(ctx, r.catalogQuery(), r.decl.ns)
 	if err != nil {
