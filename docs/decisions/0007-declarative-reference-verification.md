@@ -61,15 +61,21 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    `REVOKE` of an object in the owned namespaces (an unqualified name is in `public`, the
    pinned `search_path`). Databases, roles, tablespaces, `ALTER SYSTEM`, settings,
    transaction control, `COPY`, `DO`, `CALL`, `LOAD`, data statements, anything the
-   destructive rules match, `CREATE TABLE ... AS` and a materialized view without
-   `WITH NO DATA` (whose query would run) refuse the input before the run connects.
+   destructive rules match and `CREATE TABLE ... AS` (whose query would run) refuse the
+   input before the run connects. A materialized view is replayed `WITH NO DATA`: the
+   run appends it, or turns an explicit `WITH DATA` into it, so its query does not run
+   on the scratch database; the catalog hash does not read whether a view is populated,
+   so the step's populated view has the reference's hash.
    `CREATE EXTENSION` may create only an extension PostgreSQL ships marked trusted that
    keeps to its database: `btree_gin`, `btree_gist`, `citext`, `cube`, `dict_int`,
    `fuzzystrmatch`, `hstore`, `intarray`, `isn`, `lo`, `ltree`, `pg_trgm`, `pgcrypto`,
    `plpgsql`, `seg`, `tablefunc`, `tsm_system_rows`, `tsm_system_time`, `unaccent` and
    `uuid-ossp` (not `tcn`, which sends notifications), and `vector` (pgvector), whose
    types the platform's schemas use; any other (`dblink`, `postgres_fdw`, `file_fdw`,
-   `adminpack`, an untrusted language, `postgis`) refuses the input.
+   `adminpack`, an untrusted language, `postgis`) refuses the input. `vector` is not
+   marked trusted, so only a role allowed to create it (a superuser, or a managed
+   service's admin role) can replay a declared schema that creates it; a database owner
+   without that right is refused with `declared-failed`, naming the extension.
 
    A check of the text cannot see into a function, and an immutable function may call a
    volatile one. The server runs a function while it creates an object for a generated
@@ -83,9 +89,10 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    function makes is undone. `CREATE INDEX CONCURRENTLY` replays as `CREATE INDEX` (the
    same index); another statement that cannot run in a transaction refuses the input,
    and an enum label `ALTER TYPE ... ADD VALUE` adds cannot be used by a later declared
-   statement. Each replayed statement runs under the run's `lock_timeout` and a
-   `statement_timeout` of one minute, and the run checks that the pinned settings still
-   hold before it reads the reference.
+   statement. Before each replayed statement the run sets its `lock_timeout` and a
+   `statement_timeout` of one minute again, since a function can change them for the
+   rest of the transaction, and after each it checks that the pinned settings, both
+   limits and `role` still hold, refusing with `declared-failed` otherwise.
 
    The risk left is availability: during the reference build, which comes before any
    approval, such a function can cancel or terminate the sessions of any role whose
@@ -93,8 +100,10 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    the same role), which no rollback undoes. An additive step the run applies without
    approval has the same exposure. A run whose role is a superuser also lets such a
    function reach the server's files and programs (`COPY ... TO PROGRAM`), as any step
-   it applies could; run as the database owner, not a superuser. A run whose role is a
-   superuser logs a warning saying so, and goes on.
+   it applies could, and so does a role that is a member of a superuser role, since such
+   a function can `SET ROLE` to it; run as the database owner, a member of no superuser
+   role. A run whose role is a superuser or a member of one logs a warning saying so,
+   and goes on.
 
 7. **The result reports the catalog hash per version.** `Result.Recorded` lists each
    version whose catalog hash the run found or recorded on the database. New

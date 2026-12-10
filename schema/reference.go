@@ -34,8 +34,15 @@ var pinnedQuery = func() string {
 	return "SELECT " + strings.Join(cols, ", ")
 }()
 
-// settingChanged is a replay whose declared statements changed a pinned setting.
-type settingChanged struct{ ref string }
+// guardQuery reads, after each replayed statement, the settings a declared function must
+// leave alone: the pinned ones, the replay's limits and the role.
+var guardQuery = pinnedQuery + ", pg_catalog.current_setting('lock_timeout'), pg_catalog.current_setting('statement_timeout'), pg_catalog.current_setting('role')"
+
+// settingChanged is a replayed declared statement that changed a guarded setting.
+type settingChanged struct {
+	ref  string
+	stmt int
+}
 
 func (e *settingChanged) Error() string {
 	return "schema: a declared statement changed a pinned setting"
@@ -169,19 +176,19 @@ WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database() AND r.rolna
 	return nil
 }
 
-// warnSuperuser logs, once a run, that the run's role is a superuser: the replay runs
-// before any approval, and a declared function runs there with the role's rights.
+// warnSuperuser logs, once a run, that the run's role is a superuser or a member of one,
+// which a declared function can SET ROLE to: the replay runs before any approval.
 func (r *runner) warnSuperuser(ctx context.Context) error {
 	if r.superChecked {
 		return nil
 	}
-	rows, err := r.query(ctx, `SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER`)
+	rows, err := r.query(ctx, `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles s WHERE s.rolsuper AND pg_catalog.pg_has_role(CURRENT_USER, s.oid, 'MEMBER'))`)
 	if err != nil {
 		return err
 	}
 	r.superChecked = true
 	if len(rows) == 1 && rows[0][0] == "t" {
-		r.logf("warning: the run's role is a superuser, so a function a declared schema creates can run with superuser rights during its replay on a scratch database, before any approval; run as the database owner instead")
+		r.logf("warning: the run's role is a superuser or a member of one, so a function a declared schema creates can run with superuser rights during its replay on a scratch database, before any approval; run as the database owner, not a member of a superuser role")
 	}
 	return nil
 }
@@ -241,6 +248,8 @@ type declaredError struct {
 	ref  string
 	stmt int
 	err  error
+	// extension names the extension the statement creates, if it is CREATE EXTENSION.
+	extension string
 }
 
 func (e *declaredError) Error() string { return "schema: a declared statement failed" }
@@ -275,8 +284,8 @@ func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 			r.refuse(RunError{Code: pre.code, Message: pre.msg})
 			return false
 		case errors.As(err, &changed):
-			r.refuse(RunError{File: declaredName(changed.ref), Code: CodeDeclaredFailed,
-				Message: fmt.Sprintf("replaying version %s's declared schema changed a session setting the replay pins (search_path, TimeZone, DateStyle or check_function_bodies), so its reference schema cannot be trusted; a function the declared schema runs while creating an object must not change them", changed.ref)})
+			r.refuse(RunError{File: declaredName(changed.ref), Statement: changed.stmt, Code: CodeDeclaredFailed,
+				Message: fmt.Sprintf("replaying version %s's declared schema changed a session setting the replay holds (search_path, TimeZone, DateStyle, check_function_bodies, lock_timeout, statement_timeout or role), so its reference schema cannot be trusted; a function the declared schema runs while creating an object must not change them", changed.ref)})
 			return false
 		case errors.As(err, &decl) && errors.As(err, &pgErr) && pgErr.Code == "55P03" && ctx.Err() == nil:
 			e := filterError(decl.err, declaredName(decl.ref), decl.stmt)
@@ -287,6 +296,12 @@ func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 			e := filterError(decl.err, declaredName(decl.ref), decl.stmt)
 			e.Code = CodeDeclaredFailed
 			e.Message = fmt.Sprintf("a statement of version %s's declared schema ran longer than a declared statement may on the scratch database, so its reference schema cannot be built; creating an object of a declared schema runs no lasting work", decl.ref)
+			r.refuse(e)
+			return false
+		case errors.As(err, &decl) && decl.extension != "" && errors.As(err, &pgErr) && pgErr.Code == "42501" && ctx.Err() == nil:
+			e := filterError(decl.err, declaredName(decl.ref), decl.stmt)
+			e.Code = CodeDeclaredFailed
+			e.Message = fmt.Sprintf("version %s's declared schema creates the extension %s, which the run's role may not create: PostgreSQL does not mark it trusted, so only a role allowed to create it can (a superuser, or a managed service's admin role), and the reference schema is built by creating it on a scratch database; run as such a role", decl.ref, decl.extension)
 			r.refuse(e)
 			return false
 		case errors.As(err, &decl) && errors.As(err, &pgErr) && ctx.Err() == nil:
@@ -394,33 +409,41 @@ func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, 
 	if err := pinSettings(ctx, c); err != nil {
 		return nil, err
 	}
-	pinned, err := query(ctx, pinnedQuery)
-	if err != nil {
-		return nil, err
-	}
 	limit := replayStatementTimeout
 	if h := r.in.hooks; h != nil && h.replayStatementTimeout > 0 {
 		limit = h.replayStatementTimeout
 	}
-	if _, err := query(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1, false), pg_catalog.set_config('statement_timeout', $2, false)`,
-		strconv.FormatInt(r.lockTimeout.Milliseconds(), 10), strconv.FormatInt(limit.Milliseconds(), 10)); err != nil {
-		return nil, err
-	}
+	lockMs, stmtMs := strconv.FormatInt(r.lockTimeout.Milliseconds(), 10), strconv.FormatInt(limit.Milliseconds(), 10)
 	// One transaction, rolled back: what a declared function does beyond the scratch
 	// database while the server creates an object (a role, another database's settings) is undone.
 	if _, err := query(ctx, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 		return nil, err
 	}
+	var guarded []string
 	for k, s := range v.declared {
-		if _, _, err := execParams(ctx, c, s.SQL); err != nil {
-			return nil, &declaredError{ref: v.Ref, stmt: k + 1, err: err}
+		// Set again each time: a declared function may have changed them for the transaction.
+		if _, err := query(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)`, lockMs, stmtMs); err != nil {
+			return nil, err
 		}
-	}
-	// A function the server ran while creating an object could have changed them.
-	if after, err := query(ctx, pinnedQuery); err != nil {
-		return nil, err
-	} else if !slices.Equal(after[0], pinned[0]) {
-		return nil, &settingChanged{ref: v.Ref}
+		if guarded == nil {
+			rows, err := query(ctx, guardQuery)
+			if err != nil {
+				return nil, err
+			}
+			guarded = rows[0]
+		}
+		if _, _, err := execParams(ctx, c, s.SQL); err != nil {
+			e := &declaredError{ref: v.Ref, stmt: k + 1, err: err}
+			if w := words(s.tokens); w.up(0) == "CREATE" && w.up(1) == "EXTENSION" {
+				e.extension, _ = w.name(w.skip(2, "IF", "NOT", "EXISTS"))
+			}
+			return nil, e
+		}
+		if after, err := query(ctx, guardQuery); err != nil {
+			return nil, err
+		} else if !slices.Equal(after[0], guarded) {
+			return nil, &settingChanged{ref: v.Ref, stmt: k + 1}
+		}
 	}
 	cat, err := readCatalog(ctx, sessionCatalogQuery(c), r.decl.ns)
 	_, _ = query(ctx, `ROLLBACK`)

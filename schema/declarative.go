@@ -36,9 +36,11 @@ type DeclarativeVersion struct {
 	// nil means not sent (CodeDeclaredMissing names a missing one). It is checked like a txmode
 	// none migration file, so its statements' SQL joined may not exceed MaxFileBytes, and it
 	// may hold only CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in the owned
-	// namespaces (an unqualified name is in public), with every materialized view WITH NO
-	// DATA and only the extensions the package documentation lists, since it is replayed
-	// before any step is approved. It replays in one transaction that is rolled back; a
+	// namespaces (an unqualified name is in public), and only the extensions the package
+	// documentation lists, since it is replayed before any step is approved; a
+	// materialized view replays WITH NO DATA. An extension PostgreSQL does not mark trusted
+	// (vector) replays only for a role allowed to create it, such as a superuser or a
+	// managed service's admin role. It replays in one transaction that is rolled back; a
 	// function it declares that the server runs while creating an object (a generated
 	// column, a partition bound, an added column's default) can still cancel or terminate
 	// the sessions of the database owner's role then.
@@ -492,6 +494,9 @@ func parseDeclared(stmts []string, scope declaredScope) ([]Statement, string) {
 			return nil, fmt.Sprintf("statement %d: %s; a declared schema holds only CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in the owned namespaces", i+1, msg)
 		}
 		w := words(st.tokens)
+		if w.up(0) == "CREATE" && w.seq(1, "MATERIALIZED", "VIEW") {
+			parsed[i].SQL = withNoData(st)
+		}
 		switch {
 		case !st.RunsAlone || addedEnumLabel(st.tokens) != nil:
 		case w.up(0) == "CREATE" && w.seq(w.skip(1, "UNIQUE"), "INDEX", "CONCURRENTLY"):

@@ -136,12 +136,8 @@ func (s declaredScope) createRefusal(w words) string {
 		}
 		return ""
 	case kind == "MATERIALIZED" && w.up(i+1) == "VIEW":
-		name, j := w.name(w.skip(i+2, "IF", "NOT", "EXISTS"))
-		if !s.object(name) {
+		if name, _ := w.name(w.skip(i+2, "IF", "NOT", "EXISTS")); !s.object(name) {
 			return outside("materialized view", name)
-		}
-		if w.find(j, "WITH", "NO", "DATA") < 0 {
-			return "a materialized view must be declared WITH NO DATA: populating it runs its query"
 		}
 		return ""
 	case kind == "INDEX":
@@ -360,4 +356,18 @@ func (s declaredScope) names(w words, i int, owned func(string) bool, kind strin
 		}
 		i = j + 1
 	}
+}
+
+// withNoData returns materialized view statement st ending WITH NO DATA: the replay
+// creates the view without running its query, and the hash does not read whether a
+// view is populated.
+func withNoData(st Statement) string {
+	w, off := words(st.tokens), st.tokens[0].start
+	switch n := len(w); {
+	case n >= 3 && w.up(n-3) == "WITH" && w.up(n-2) == "NO" && w.up(n-1) == "DATA":
+		return st.SQL
+	case n >= 2 && w.up(n-2) == "WITH" && w.up(n-1) == "DATA":
+		return st.SQL[:w[n-1].start-off] + "NO " + st.SQL[w[n-1].start-off:]
+	}
+	return st.SQL + " WITH NO DATA"
 }

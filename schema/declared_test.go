@@ -89,7 +89,6 @@ func TestParseDeclaredRefusesWhatReachesBeyondTheOwnedNamespaces(t *testing.T) {
 		{"SELECT 1", "SELECT is not object DDL"},
 		{"INSERT INTO public.orders VALUES (1)", "INSERT is not object DDL"},
 		{"CREATE TABLE public.copy AS SELECT * FROM public.orders", "CREATE TABLE ... AS runs a query"},
-		{"CREATE MATERIALIZED VIEW app.m AS SELECT app.f(1)", "WITH NO DATA"},
 		{"CREATE TEMP TABLE t (id int)", "temporary"},
 		{"CREATE TABLE elsewhere.t (id int)", "table elsewhere.t is not in an owned namespace"},
 		{"CREATE TABLE otherdb.public.t (id int)", "otherdb.public.t is not in an owned namespace"},
@@ -153,5 +152,26 @@ func TestParseDeclaredReplaysEachStatementInOneTransaction(t *testing.T) {
 	}
 	if want := "ALTER TYPE public.mood ADD VALUE 'meh'"; got[1].SQL != want {
 		t.Errorf("enum label: %q, want %q", got[1].SQL, want)
+	}
+}
+
+func TestParseDeclaredReplaysAMaterializedViewWithNoData(t *testing.T) {
+	scope := newDeclaredScope([]string{"public"})
+	for in, want := range map[string]string{
+		"CREATE MATERIALIZED VIEW public.m AS SELECT 1 AS one":                               "CREATE MATERIALIZED VIEW public.m AS SELECT 1 AS one WITH NO DATA",
+		"CREATE MATERIALIZED VIEW public.m AS SELECT 1 AS one WITH DATA":                     "CREATE MATERIALIZED VIEW public.m AS SELECT 1 AS one WITH NO DATA",
+		"CREATE MATERIALIZED VIEW public.m AS SELECT 1 AS one with /* c */ data":             "CREATE MATERIALIZED VIEW public.m AS SELECT 1 AS one with /* c */ NO data",
+		"CREATE MATERIALIZED VIEW public.m AS SELECT 1 AS one WITH NO DATA":                  "CREATE MATERIALIZED VIEW public.m AS SELECT 1 AS one WITH NO DATA",
+		"CREATE MATERIALIZED VIEW IF NOT EXISTS public.m WITH (fillfactor = 70) AS SELECT 1": "CREATE MATERIALIZED VIEW IF NOT EXISTS public.m WITH (fillfactor = 70) AS SELECT 1 WITH NO DATA",
+		"CREATE MATERIALIZED VIEW public.m AS WITH x AS (SELECT 1 AS one) SELECT one FROM x": "CREATE MATERIALIZED VIEW public.m AS WITH x AS (SELECT 1 AS one) SELECT one FROM x WITH NO DATA",
+	} {
+		got, msg := parseDeclared([]string{in}, scope)
+		if msg != "" {
+			t.Errorf("%s: refused: %s", in, msg)
+			continue
+		}
+		if got[0].SQL != want {
+			t.Errorf("%s:\n got %q\nwant %q", in, got[0].SQL, want)
+		}
 	}
 }

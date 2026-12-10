@@ -554,6 +554,28 @@ func TestDeclarativeDeclaredVectorColumnReplays(t *testing.T) {
 	}
 }
 
+func TestDeclarativeDeclaredVectorNeedsARoleAllowedToCreateIt(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	if len(d.strings(`SELECT name FROM pg_available_extensions WHERE name = 'vector'`)) == 0 {
+		t.Skip("the test server does not have the vector extension")
+	}
+	_, app := ownedBy(t, d)
+	schema := []string{"CREATE EXTENSION IF NOT EXISTS vector", "CREATE TABLE public.items (id int, embedding public.vector(3))"}
+	in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema)},
+	}, CreateScript: stmts(schema)}
+	r := d.declareOn(d.openAs(app), in)
+	wantVerdict(t, r, VerdictRefused)
+	if e := r.res.Errors[0]; e.Code != CodeDeclaredFailed || e.SQLState != "42501" || e.Statement != 1 ||
+		!strings.Contains(e.Message, "creates the extension vector, which the run's role may not create") {
+		t.Fatalf("error = %+v", e)
+	}
+	if d.exists("public.items") {
+		t.Fatal("the create script ran")
+	}
+}
+
 func TestDeclarativeRunWarnsWhenItsRoleIsASuperuser(t *testing.T) {
 	testDatabaseURL(t)
 	d := newTestDB(t)
@@ -565,12 +587,97 @@ func TestDeclarativeRunWarnsWhenItsRoleIsASuperuser(t *testing.T) {
 		t.Fatalf("%d warnings in the log:\n%s", n, r.log)
 	}
 	other := newTestDB(t)
-	_, app := ownedBy(t, other)
+	owner, app := ownedBy(t, other)
 	r = other.declareOn(other.openAs(app), f.input("v1"))
 	wantVerdict(t, r, VerdictApplied)
 	if strings.Contains(r.log, warning) {
 		t.Fatalf("a run as a role that is no superuser warned:\n%s", r.log)
 	}
+	// A member of a superuser role can SET ROLE to it.
+	other.exec("GRANT " + other.loginRole("SUPERUSER") + " TO " + owner)
+	r = other.declareOn(other.openAs(app), f.input("v1"))
+	wantVerdict(t, r, VerdictUpToDate)
+	if n := strings.Count(r.log, "warning: the run's role is a superuser or a member of one"); n != 1 {
+		t.Fatalf("%d warnings in the log:\n%s", n, r.log)
+	}
+}
+
+func TestDeclarativeReplayKeepsItsLimitsAndRole(t *testing.T) {
+	testDatabaseURL(t)
+	for _, tc := range []struct{ name, set string }{
+		{"statement_timeout", "pg_catalog.set_config('statement_timeout', '0', true)"},
+		{"lock_timeout", "pg_catalog.set_config('lock_timeout', '0', true)"},
+		{"role", "pg_catalog.set_config('role', 'pg_monitor', true)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDB(t)
+			// Statement 3 lifts a setting for the rest of the transaction; statement 4 would sleep past the limit.
+			schema := []string{
+				"CREATE FUNCTION public.lift() RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT length(" + tc.set + ") $$",
+				"CREATE TABLE public.t (id int)",
+				"ALTER TABLE public.t ADD COLUMN c int DEFAULT public.lift()",
+				"ALTER TABLE public.t ADD COLUMN s int DEFAULT public.slow()",
+			}
+			schema = append([]string{"CREATE FUNCTION public.slow() RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT 1 FROM pg_catalog.pg_sleep(2) $$"}, schema...)
+			in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+				{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema[:3])},
+			}, CreateScript: stmts(schema[:3])}
+			in.hooks = fastHooks()
+			in.hooks.replayStatementTimeout = 500 * time.Millisecond
+			start := time.Now()
+			r := d.declare(in)
+			wantVerdict(t, r, VerdictRefused)
+			if e := r.res.Errors[0]; e.Code != CodeDeclaredFailed || e.File != "declared:v1" || e.Statement != 4 || !strings.Contains(e.Message, "changed a session setting") {
+				t.Fatalf("error = %+v", e)
+			}
+			if took := time.Since(start); took > 2*time.Second {
+				t.Fatalf("the run took %s", took)
+			}
+			wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+		})
+	}
+}
+
+func TestDeclarativeReplayLimitHoldsForTheStatementThatLiftsIt(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	// The server arms a statement's timeout as it starts: lifting it inside the statement is too late.
+	schema := []string{
+		"CREATE FUNCTION public.lift() RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT length(pg_catalog.set_config('statement_timeout', '0', true)) $$",
+		"CREATE FUNCTION public.slow() RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT 1 FROM pg_catalog.pg_sleep(2) $$",
+		"CREATE TABLE public.t (id int)",
+		"ALTER TABLE public.t ADD COLUMN c int DEFAULT public.lift(), ADD COLUMN s int DEFAULT public.slow()",
+	}
+	in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema[:3])},
+	}, CreateScript: stmts(schema[:3])}
+	in.hooks = fastHooks()
+	in.hooks.replayStatementTimeout = 500 * time.Millisecond
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	if e := r.res.Errors[0]; e.Code != CodeDeclaredFailed || e.SQLState != "57014" || e.Statement != 4 {
+		t.Fatalf("error = %+v", e)
+	}
+}
+
+func TestDeclarativeMaterializedViewReplaysWithoutItsQuery(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	// Its query sleeps past the replay's limit: the replay must not run it, the step does.
+	view := "CREATE MATERIALIZED VIEW public.mv AS SELECT 1 AS one FROM pg_catalog.pg_sleep(1)"
+	for _, declaredView := range []string{view, view + " WITH DATA"} {
+		schema := []string{declaredView}
+		in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+			{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts([]string{view})},
+		}, CreateScript: stmts([]string{view})}
+		in.hooks = fastHooks()
+		in.hooks.replayStatementTimeout = 500 * time.Millisecond
+		r := d.declare(in)
+		if r.res.Verdict != VerdictApplied && r.res.Verdict != VerdictUpToDate {
+			t.Fatalf("%s: verdict %q, errors %v, mismatch %+v", declaredView, r.res.Verdict, r.res.Errors, r.res.Mismatch)
+		}
+	}
+	wantEqual(t, "populated", d.strings(`SELECT relispopulated::text FROM pg_class WHERE oid = 'public.mv'::regclass`), []string{"true"})
 }
 
 func TestDeclarativeReplayThatChangesAPinnedSettingRefuses(t *testing.T) {
