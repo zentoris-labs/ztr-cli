@@ -21,8 +21,23 @@ var ErrOtherServer = errors.New("schema: " + otherServerMessage)
 // RunError.Message carries it.
 const otherServerMessage = "a session of the run reached another server than the one holding the run's lock; name one server in the connection settings"
 
-// CodeOtherServer is RunError.Code for ErrOtherServer.
-const CodeOtherServer = "other-server"
+// RunError.Code values.
+const (
+	// CodeOtherServer is the code of ErrOtherServer.
+	CodeOtherServer = "other-server"
+	// CodeStepMismatch: a declarative step, or the create script, ran without producing
+	// the hash of its version's reference schema. The verdict is refused; a step that
+	// runs in one transaction was rolled back, any other stays partly applied.
+	CodeStepMismatch = "step-mismatch"
+	// CodeNoCreateDB: the run's role may not create the scratch database a declarative
+	// run builds a reference schema on (it lacks CREATEDB). The verdict is refused and
+	// nothing was applied.
+	CodeNoCreateDB = "no-createdb"
+	// CodeDeclaredFailed: a statement of a version's declared schema failed on the
+	// scratch database, so its reference schema could not be built. The error carries
+	// the statement and its SQLSTATE. The verdict is refused and nothing was applied.
+	CodeDeclaredFailed = "declared-failed"
+)
 
 // RunError is one error of a migration run. It never carries text the database server
 // wrote: any server message, DETAIL, HINT, CONTEXT or WHERE can hold values read from

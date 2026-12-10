@@ -1,0 +1,278 @@
+package schema
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	neturl "net/url"
+	"strings"
+	"testing"
+)
+
+// scratchLeft lists the scratch databases of d's database that exist.
+func (d *testDB) scratchLeft() []string {
+	d.t.Helper()
+	return d.strings(`SELECT datname FROM pg_database WHERE starts_with(datname, $1) ORDER BY 1`, d.scratchPrefix())
+}
+
+func (d *testDB) scratchPrefix() string {
+	d.t.Helper()
+	return scratchPrefix + d.strings(`SELECT oid::text FROM pg_database WHERE datname = current_database()`)[0] + "_"
+}
+
+// trimLineage is a parent with one table and a target whose declared schema spells
+// TRIM(BOTH 'x' FROM s), with a step that swaps its arguments: btrim('x', s) trims s
+// out of 'x', which the server accepts and renders differently.
+func trimLineage() DeclarativeInput {
+	parent := []string{"CREATE TABLE public.a (id int)"}
+	return DeclarativeInput{Target: "t", Versions: []DeclarativeVersion{
+		{Ref: "p", DeclaredHash: declared("p"), Declared: parent, Step: stmts(parent)},
+		{Ref: "t", Parent: "p", DeclaredHash: declared("t"), Declared: append(parent,
+			"CREATE TABLE public.c (s text CHECK (TRIM(BOTH 'x' FROM s) <> ''), g text GENERATED ALWAYS AS (TRIM(BOTH 'x' FROM s)) STORED)",
+			"CREATE INDEX c_ix ON public.c ((TRIM(BOTH 'x' FROM s)))",
+		), Step: stmts([]string{
+			`CREATE TABLE "public"."c" ("s" text, "g" text GENERATED ALWAYS AS (btrim('x'::text, s)) STORED, CONSTRAINT "c_s_check" CHECK ((btrim('x'::text, s) <> ''::text)))`,
+			"CREATE INDEX c_ix ON public.c (btrim('x'::text, s))",
+		})},
+	}, CreateScript: stmts(parent)}
+}
+
+func TestDeclarativeStepDifferingFromItsReferenceRollsBack(t *testing.T) {
+	testDatabaseURL(t)
+	in := trimLineage()
+	d := newTestDB(t)
+	first := in
+	first.Target, first.Versions = "p", in.Versions[:1]
+	wantVerdict(t, d.declare(first), VerdictApplied)
+	parent := mustHash(t, d.db, nil)
+
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	e := r.res.Errors[0]
+	if e.Code != CodeStepMismatch || e.File != "t" || !strings.Contains(e.Message, "rolled back") {
+		t.Fatalf("error = %+v", e)
+	}
+	if !strings.Contains(r.log, "built the reference schema of t") {
+		t.Fatalf("no reference was built:\n%s", r.log)
+	}
+	if d.exists("public.c") {
+		t.Fatal("the step that differs from its reference committed")
+	}
+	d.wantHash(t, parent)
+	wantEqual(t, "ledger", d.ledgerRows(), []string{"create:p declarative-create applied 1"})
+	wantEqual(t, "recorded", d.strings(`SELECT version FROM zentoris.schema_catalog`), []string{"p"})
+	wantEqual(t, "pending", r.res.Pending, []PendingStep{{Name: "t", Approved: true}})
+	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+
+	// A step that does produce the declared schema is applied.
+	in.Versions[1].Step = stmts(in.Versions[1].Declared[1:])
+	r = d.declare(in)
+	wantVerdict(t, r, VerdictApplied)
+	target := mustHash(t, d.db, nil)
+	wantEqual(t, "recorded", r.res.Recorded, []RecordedVersion{{Version: "t", CatalogHash: target}})
+}
+
+func TestDeclarativePinsSessionSettings(t *testing.T) {
+	testDatabaseURL(t)
+	e := newCatalogEnv(t)
+	app, super := e.ownedDB()
+	d := &testDB{t: t, db: app, other: super}
+	// Defaults that would resolve the unqualified table elsewhere and read the constant
+	// as another instant.
+	mustExec(t, super, "CREATE SCHEMA elsewhere AUTHORIZATION "+e.app)
+	mustExec(t, super, "ALTER DATABASE "+currentDatabase(t, super)+" SET search_path = elsewhere")
+	mustExec(t, e.admin, "ALTER ROLE "+e.app+" SET TimeZone = 'Asia/Tokyo'")
+	mustExec(t, e.admin, "ALTER ROLE "+e.app+" SET DateStyle = 'SQL, DMY'")
+	t.Cleanup(func() { _, _ = e.admin.Exec("ALTER ROLE " + e.app + " RESET ALL") })
+	schema := []string{"CREATE TABLE events (id int, at timestamptz DEFAULT '01/02/2024 10:00')"}
+	in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+		{Ref: "v0", DeclaredHash: declared("v0"), Declared: []string{}, Step: stmts(nil)},
+		{Ref: "v1", Parent: "v0", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema)},
+	}, CreateScript: stmts(nil)}
+	v0 := in
+	v0.Target, v0.Versions = "v0", in.Versions[:1]
+	wantVerdict(t, d.declare(v0), VerdictApplied)
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictApplied)
+	wantEqual(t, "steps", stepNames(r.res.Steps), []string{"v1"})
+	wantEqual(t, "default", strings.Join(d.strings(`SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'public.events'::regclass`), ""),
+		"'2024-01-02 10:00:00+00'::timestamp with time zone")
+}
+
+func currentDatabase(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var name string
+	if err := db.QueryRow(`SELECT current_database()`).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+func TestDeclarativeNeedsCreateDBOnlyToVerify(t *testing.T) {
+	testDatabaseURL(t)
+	e := newCatalogEnv(t)
+	app, super := e.ownedDB()
+	d := &testDB{t: t, db: app, other: super}
+	f := declFixture{}
+	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+	mustExec(t, e.admin, "ALTER ROLE "+e.app+" NOCREATEDB")
+
+	// Nothing to verify: no scratch database.
+	r := d.declare(f.input("v1"))
+	wantVerdict(t, r, VerdictUpToDate)
+	if strings.Contains(r.log, "reference") {
+		t.Fatalf("an up-to-date run built a reference:\n%s", r.log)
+	}
+
+	r = d.declare(f.input("v2"))
+	wantVerdict(t, r, VerdictRefused)
+	wantEqual(t, "error", r.res.Errors[0], RunError{SQLState: "42501", Condition: "insufficient_privilege", Code: CodeNoCreateDB,
+		Message: r.res.Errors[0].Message})
+	if !strings.Contains(r.res.Errors[0].Message, "CREATEDB") {
+		t.Fatalf("error = %+v", r.res.Errors[0])
+	}
+	wantEqual(t, "pending", r.res.Pending, []PendingStep{{Name: "v2", Approved: true}})
+	wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 1"})
+
+	// An empty database fails the same way before it creates anything.
+	empty, superEmpty := e.ownedDB()
+	ed := &testDB{t: t, db: empty, other: superEmpty}
+	r = ed.declare(f.input("v1"))
+	wantVerdict(t, r, VerdictRefused)
+	wantEqual(t, "code", r.res.Errors[0].Code, CodeNoCreateDB)
+	if ed.exists("zentoris.schema_migrations") || ed.exists("public.orders") {
+		t.Fatal("a run that could not verify changed the database")
+	}
+}
+
+func TestDeclarativeScratchDatabasesAreSweptByPrefix(t *testing.T) {
+	f := fixture(t)
+	d := newTestDB(t)
+	orphan := d.scratchPrefix() + "000000000000"
+	other := scratchPrefix + "4294967295_000000000000"
+	for _, name := range []string{orphan, other} {
+		if _, err := d.admin.Exec("CREATE DATABASE " + name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, name := range []string{orphan, other} {
+			_, _ = d.admin.Exec("DROP DATABASE IF EXISTS " + name)
+		}
+	})
+	r := d.declare(f.input("v1"))
+	wantVerdict(t, r, VerdictApplied)
+	if !strings.Contains(r.log, "removed the scratch database "+orphan) {
+		t.Fatalf("log:\n%s", r.log)
+	}
+	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+	var n int
+	if err := d.admin.QueryRow(`SELECT count(*) FROM pg_database WHERE datname = $1`, other).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("another database's scratch database: %d (%v)", n, err)
+	}
+}
+
+func TestDeclarativeDeclaredSchemaThatFailsRefuses(t *testing.T) {
+	f := fixture(t)
+	d := newTestDB(t)
+	in := f.input("v1")
+	in.Versions[0].Declared = []string{"CREATE TABLE public.orders (id bigint PRIMARY KEY)", "CREATE INDEX ON public.missing (id)"}
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	wantEqual(t, "error", r.res.Errors[0], RunError{SQLState: "42P01", Condition: "undefined_table", File: "declared:v1", Statement: 2,
+		Position: r.res.Errors[0].Position, Code: CodeDeclaredFailed, Message: r.res.Errors[0].Message})
+	if d.exists("zentoris.schema_migrations") || d.exists("public.orders") {
+		t.Fatal("a run whose reference failed changed the database")
+	}
+	wantEqual(t, "scratch databases left", d.scratchLeft(), []string{})
+}
+
+func TestDeclarativeSameDeclaredHashIsTheSameSchema(t *testing.T) {
+	f := fixture(t)
+	d := newTestDB(t)
+	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+	in := DeclarativeInput{Target: "v1again", Versions: append(f.versions(),
+		DeclarativeVersion{Ref: "v1again", Parent: "v1", DeclaredHash: declared("v1"), Declared: createScript(declV1), Step: stmts(nil)})}
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictUpToDate)
+	wantEqual(t, "lineage", *r.res.Lineage, LineageResult{Live: ptr(f.h["v1"]), Match: LineageTarget, Version: "v1again"})
+	if strings.Contains(r.log, "reference") {
+		t.Fatalf("a run with nothing to verify built a reference:\n%s", r.log)
+	}
+
+	// A recorded version the lineage does not list is refused.
+	in = f.input("v2")
+	in.Versions = in.Versions[1:2]
+	in.Versions[0].Parent = ""
+	r = d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	if !strings.Contains(r.err.Error(), "records the schema of version v1, which the lineage does not list") {
+		t.Fatalf("error = %v", r.err)
+	}
+}
+
+func TestDeclarativeReferenceKeepsTheDatabaseEncodingAndLocale(t *testing.T) {
+	testDatabaseURL(t)
+	d := newTestDB(t)
+	name := "ztr_latin1_" + randomHex(6)
+	if _, err := d.admin.Exec("CREATE DATABASE " + name + " TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.admin.Exec("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)") })
+	u, err := neturl.Parse(testDatabaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	db, err := Open(context.Background(), u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	l := &testDB{t: t, db: db, other: db}
+	schema := []string{"CREATE TABLE public.labels (s varchar(3) DEFAULT '\u00e7\u00e9' CHECK (s > '\u00e9'))"}
+	in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema)},
+	}, CreateScript: stmts(schema)}
+	r := l.declare(in)
+	wantVerdict(t, r, VerdictApplied)
+	wantEqual(t, "encoding", l.strings(`SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()`), []string{"LATIN1"})
+}
+
+func TestDeclarativeInputJSON(t *testing.T) {
+	doc := `{
+	  "target": "v2",
+	  "namespaces": ["public"],
+	  "versions": [
+	    {"ref": "v1", "declaredHash": {"algorithm": "a-1", "digest": "d1"}, "step": []},
+	    {"ref": "v2", "parent": "v1",
+	     "declaredHash": {"algorithm": "a-1", "digest": "d2"},
+	     "declared": ["CREATE TABLE public.t (id int)"],
+	     "step": [{"sql": "CREATE TABLE public.t (id int)", "timeoutMs": 5, "lockTimeoutMs": 6}]}
+	  ],
+	  "createScript": [{"sql": "CREATE TABLE public.t (id int)"}],
+	  "approval": "additive-only",
+	  "approved": ["v2"],
+	  "runId": "r1"
+	}`
+	dec := json.NewDecoder(strings.NewReader(doc))
+	dec.DisallowUnknownFields()
+	var in DeclarativeInput
+	if err := dec.Decode(&in); err != nil {
+		t.Fatal(err)
+	}
+	want := DeclarativeInput{Target: "v2", Namespaces: []string{"public"}, Versions: []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: DeclaredHash{Algorithm: "a-1", Digest: "d1"}, Step: []DeclarativeStatement{}},
+		{Ref: "v2", Parent: "v1", DeclaredHash: DeclaredHash{Algorithm: "a-1", Digest: "d2"}, Declared: []string{"CREATE TABLE public.t (id int)"},
+			Step: []DeclarativeStatement{{SQL: "CREATE TABLE public.t (id int)", TimeoutMs: 5, LockTimeoutMs: 6}}},
+	}, CreateScript: stmts([]string{"CREATE TABLE public.t (id int)"}), Approval: ApproveAdditiveOnly, Approved: []string{"v2"}, RunID: "r1"}
+	wantEqual(t, "decoded", in, want)
+	if in.Versions[0].Declared != nil {
+		t.Fatal("an absent declared schema decoded as an empty one")
+	}
+	b, err := json.Marshal(RecordedVersion{Version: "v2", CatalogHash: CatalogHash{Algorithm: 1, ServerMajor: 17, Digest: "sha256:00"}})
+	wantEqual(t, "recorded", string(b), `{"version":"v2","catalogHash":{"algorithm":1,"serverMajor":17,"digest":"sha256:00"}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+}

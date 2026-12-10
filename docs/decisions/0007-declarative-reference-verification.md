@@ -1,0 +1,89 @@
+# 0007 - Declarative steps are verified against a reference built on the database's own server
+
+- Status: Accepted
+- Date: 2026-12-10
+
+## Context
+
+`schema.ApplyDeclarative` ([0005](0005-exported-schema-package.md)) runs the stored steps of
+a declarative schema and records a step only when the database then has the version's
+canonical catalog hash (`HashCatalog`). Until now every version in its input carried that
+hash, computed once when the version was published, on some other PostgreSQL server.
+
+A catalog hash is a property of one server as much as of the schema: the same DDL renders
+differently under another major version, another owner, or other session defaults, and a
+hash computed elsewhere can only be compared, never explained. The run also needs the
+target's hash before it applies anything, to adopt a database whose ledger is empty.
+
+## Decision
+
+1. **A version is identified by its declared hash, not by a catalog hash.**
+   `DeclarativeVersion.Hash` (a `CatalogHash`) is replaced by `DeclaredHash`
+   (`{"algorithm", "digest"}`), which the run compares but never computes: two versions
+   with the same declared hash have the same schema. Each version may also carry
+   `Declared`, its declared schema as a list of statements in dependency order; it is
+   required for the target and for every version whose step the run applies.
+   `DeclarativeInput.TargetCatalog` is removed: the target's rows now come from its
+   reference. `DeclarativeInput` gains JSON tags, so its encoding is the documented shape.
+
+2. **The reference is built on a scratch database of the same server.** Before the first
+   statement of a run touches the database, the run creates a database named
+   `zentoris_scratch_<database OID>_<random>` from `template0` with the database's
+   encoding and locale, replays the version's declared schema statement by statement,
+   reads its catalog hash and drops it. A run first removes any scratch database of its
+   own database an earlier run left; the OID in the name keeps it away from other
+   databases' runs on the same server. The run's role needs `CREATEDB`. Nothing is built
+   when nothing is pending.
+
+3. **Each step commits only when it matches its reference.** The step runs in one
+   transaction (when its statements allow), the run reads the catalog hash inside it and
+   commits only when it equals the reference's; otherwise it rolls back.
+
+4. **Settings are pinned.** Every migration session of a declarative run and every replay
+   runs with `search_path = public`, `TimeZone = UTC`, `DateStyle = 'ISO, MDY'` and
+   `check_function_bodies = off`, so the database's and role's defaults cannot make the
+   step and its reference resolve names or read constants differently.
+
+5. **Where the database is comes from what it recorded.** The ledger table
+   `zentoris.schema_catalog` already records the version a database is at and its
+   catalog hash there. The run places the database on the lineage from that version
+   (and versions sharing its declared hash), checks each step's parent against the
+   recorded hash, and shows drift against the recorded rows. With no record, the database
+   is compared with the target's reference only. A record read on another PostgreSQL major
+   is treated as no record.
+
+6. **The result reports the catalog hash per version.** `Result.Recorded` lists each
+   version whose catalog hash the run found or recorded on the database. Three new
+   `RunError.Code` values, each with the verdict `refused`: `step-mismatch` (a step did not
+   produce its reference; a transactional step was rolled back), `no-createdb` and
+   `declared-failed` (a declared statement failed on the scratch database).
+
+The input change, old and new:
+
+```text
+version (before)                         version (after)
+{"ref", "parent",                        {"ref", "parent",
+ "hash": {"algorithm", "serverMajor",     "declaredHash": {"algorithm", "digest"},
+          "digest"},                      "declared": ["<statement>", ...],
+ "step": [...]}                           "step": [...]}
+
+input (before)                           input (after)
+TargetCatalog (rows of the target)       removed
+```
+
+## Consequences
+
+- A breaking change of the exported API under 0005's pre-1.0 promise: it needs a minor
+  release and a release-notes entry.
+- A run that applies a step costs one scratch database per distinct declared schema it
+  verifies (CREATE DATABASE, a replay and a catalog read); a run with nothing pending
+  costs nothing extra.
+- A role without `CREATEDB`, or a server that does not admit the role to the scratch
+  database, cannot apply steps; there is no fallback that verifies in place.
+- The scratch database does not inherit `ALTER DATABASE ... SET` defaults of the database;
+  settings beyond the pinned ones that change how DDL renders must not be set there.
+- A step that cannot run in one transaction is still verified, but a mismatch leaves it
+  partly applied, as before.
+- The reference replay runs the declared DDL on the database's server as the run's role,
+  so a declared statement that does work at creation (a materialized view with data)
+  costs that work there.

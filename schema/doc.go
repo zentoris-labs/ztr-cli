@@ -9,9 +9,10 @@
 // Database access goes through database/sql with the pgx driver
 // (github.com/jackc/pgx/v5/stdlib), so callers hold a plain *sql.DB. Open opens and checks
 // a connection, Apply applies a versioned file set to it, ApplyDeclarative brings it to a
-// version of a declarative schema by stored steps, and HashCatalog computes the canonical
-// catalog hash of its namespaces; everything else in this package is pure and touches
-// neither a database nor the network.
+// version of a declarative schema by stored steps, each verified against a reference
+// schema built on a scratch database of the same server, and HashCatalog computes the
+// canonical catalog hash of its namespaces; everything else in this package is pure and
+// touches neither a database nor the network.
 //
 // # Migration files
 //
@@ -177,15 +178,45 @@
 // # Declarative schemas
 //
 // ApplyDeclarative brings a database to a version of a declarative schema by running the
-// steps stored when its versions were published, deciding from the database's catalog
-// hash where in the version lineage it is. It shares Apply's ledger, lock, sessions,
-// retries, approval rule and error filtering; see ApplyDeclarative. The Result adds
-// "lineage" (where the database was found) and, for drift, "drift":
+// steps stored when its versions were published, deciding from the schema the database's
+// ledger recorded where in the version lineage it is, and verifying every step against
+// the version's reference schema: its declared schema replayed on a scratch database of
+// the same server. It shares Apply's ledger, lock, sessions, retries, approval rule and
+// error filtering; see ApplyDeclarative. Its input (DeclarativeInput) as JSON, with one
+// entry per version:
+//
+//	{
+//	  "target": "<ref>",
+//	  "namespaces": ["public"],
+//	  "versions": [
+//	    {"ref": "<ref>", "parent": "<ref>",
+//	     "declaredHash": {"algorithm": "<id>", "digest": "<digest>"},
+//	     "declared": ["CREATE TABLE ...", "CREATE INDEX ..."],
+//	     "step": [{"sql": "ALTER TABLE ...", "timeoutMs": 0, "lockTimeoutMs": 0}]}
+//	  ],
+//	  "createScript": [{"sql": "CREATE TABLE ..."}],
+//	  "approval": "all | additive-only | none",
+//	  "approved": ["<ref>"],
+//	  "runId": "<id>"
+//	}
+//
+// A version is identified by its declared hash, which the run compares but never
+// computes, and carries no catalog hash: the catalog hash of a version is a fact of each
+// database, which the run records there and reports. "declared" is required for the
+// target and for every version whose step the run applies. The Result adds "lineage"
+// (where the database was found), "recorded" (each version whose catalog hash the run
+// found or recorded on the database) and, for drift, "drift":
 //
 //	"lineage": {"live": {"algorithm": 1, "serverMajor": 17, "digest": "sha256:<hex>"},
 //	            "match": "target | ancestor | descendant | diverged | none | empty | resuming",
 //	            "version": "<ref>", "forkPoint": "<ref>"},
+//	"recorded": [{"version": "<ref>",
+//	              "catalogHash": {"algorithm": 1, "serverMajor": 17, "digest": "sha256:<hex>"}}],
 //	"drift": {"baseline": "<ref>", "step": "<ref>", "statementsDone": 1,
 //	          "changes": [{"change": "added", "category": "table", "object": "public.extra"}],
 //	          "omitted": 0}
+//
+// An error a caller may act on carries a "code": "step-mismatch" (CodeStepMismatch),
+// "no-createdb" (CodeNoCreateDB) or "declared-failed" (CodeDeclaredFailed), each with the
+// verdict refused, besides "other-server" (CodeOtherServer).
 package schema

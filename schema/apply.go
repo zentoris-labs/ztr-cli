@@ -154,6 +154,11 @@ type Result struct {
 	// Drift is the difference between the database and a schema a declarative run
 	// knows (DriftResult.Baseline), when it refused the schema it found.
 	Drift *DriftResult `json:"drift,omitempty"`
+	// Recorded lists, for a declarative run, the versions whose catalog hash the run
+	// found or recorded on this database, in the order it did: the version an adoption
+	// recorded, each step it applied and the version it found the database at when
+	// nothing was pending. The hash is the one HashCatalog computes for the database.
+	Recorded []RecordedVersion `json:"recorded,omitempty"`
 	// Steps are the steps this run applied, in order.
 	Steps []StepResult `json:"steps"`
 	// Pending are the pending steps this run did not apply (all of them for
@@ -179,6 +184,13 @@ type AdoptionResult struct {
 	Baseline string `json:"baseline,omitempty"`
 	// Files counts the files recorded as applied.
 	Files int `json:"files"`
+}
+
+// RecordedVersion is a version of a declarative schema and the catalog hash it has on the
+// database a run applied it to.
+type RecordedVersion struct {
+	Version     string      `json:"version"`
+	CatalogHash CatalogHash `json:"catalogHash"`
 }
 
 // StepResult is one applied step.

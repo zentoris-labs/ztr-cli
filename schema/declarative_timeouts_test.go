@@ -23,8 +23,8 @@ func probeSettings(k string) string {
 func timedLineage(t *testing.T, f declFixture, schema []string, step ...DeclarativeStatement) DeclarativeInput {
 	t.Helper()
 	return DeclarativeInput{Target: "v2", Versions: []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
-		{Ref: "v2", Parent: "v1", Hash: mustScratchHash(t, declV1, schema), Step: step},
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: declV1, Step: stmts(declV1)},
+		{Ref: "v2", Parent: "v1", DeclaredHash: declared("v2"), Declared: createScript(declV1, schema), Step: step},
 	}}
 }
 

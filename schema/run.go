@@ -53,6 +53,11 @@ type runner struct {
 	logMu sync.Mutex
 	// connect opens the session of one unit; release closes it.
 	connect func(context.Context) (c *pgconn.PgConn, release func(), err error)
+	// cfg is the connection settings connect uses; a scratch database is reached with a
+	// copy naming it.
+	cfg *pgconn.Config
+	// scratchPrefix starts the names of this database's scratch databases.
+	scratchPrefix string
 
 	lockTimeout time.Duration
 	// concurrentLockTimeout bounds each lock wait of a concurrent index statement.
@@ -242,7 +247,8 @@ func (r *runner) run(ctx context.Context, db *sql.DB) {
 		}
 		r.lc = sc.Conn().PgConn()
 		if r.connect == nil {
-			r.connect = r.directSessions(sc.Conn().Config().Config.Copy())
+			r.cfg = sc.Conn().Config().Config.Copy()
+			r.connect = r.directSessions(r.cfg)
 		}
 		if r.prepareLockSession(ctx) && r.acquireLock(ctx) && r.recordServer(ctx) {
 			stop := r.keepAlive()
@@ -609,7 +615,8 @@ func (r *runner) approves(name string, destructive bool) bool {
 
 // unit runs fn in a new session on the server that holds the run's lock, and closes the
 // session afterwards. A control session (planning, ledger, cleanup) gets search_path
-// pg_catalog; a migration's session keeps the database's and role's defaults.
+// pg_catalog; a migration's session keeps the database's and role's defaults, except
+// that a declarative run's gets pinnedSettings.
 func (r *runner) unit(ctx context.Context, control bool, fn func() error) error {
 	c, release, err := r.open(ctx)
 	if err != nil {
@@ -646,9 +653,8 @@ func (r *runner) unit(ctx context.Context, control bool, fn func() error) error 
 			return err
 		}
 	} else if r.decl != nil {
-		// A declarative step creates functions in the order its generator chose, so a
-		// body may name an object a later statement creates, as pg_dump's output may.
-		if err := r.exec(ctx, `SELECT pg_catalog.set_config('check_function_bodies', 'off', false)`); err != nil {
+		// A step must resolve names and parse constants as its reference's replay did.
+		if err := pinSettings(ctx, r.pc); err != nil {
 			return err
 		}
 	}

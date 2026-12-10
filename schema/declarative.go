@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,14 +24,40 @@ type DeclarativeVersion struct {
 	// Parent is the Ref of the version this one's step starts from; empty for the first
 	// version of a line. A parent missing from the input ends the walk there.
 	Parent string `json:"parent,omitempty"`
-	// Hash is the canonical catalog hash of the version's schema (HashCatalog), computed
-	// on the same PostgreSQL major as the database.
-	Hash CatalogHash `json:"hash"`
+	// DeclaredHash identifies the version's declared schema. Two versions with the same
+	// declared hash have the same schema.
+	DeclaredHash DeclaredHash `json:"declaredHash"`
+	// Declared is the version's declared schema, one SQL statement per entry, in an order
+	// that creates every object after the objects it depends on. The run replays it on a
+	// scratch database to build the version's reference schema, which a step must
+	// produce. It is required for the target and for every version whose step the run
+	// applies, and is otherwise optional; nil means not sent. It is checked like a txmode
+	// none migration file, so its statements' SQL joined may not exceed MaxFileBytes.
+	Declared []string `json:"declared,omitempty"`
 	// Step is the stored statement list that takes the parent's schema to this
 	// version's, in order, one SQL statement per entry. It is run as stored, never
 	// regenerated. It is checked like a migration file, so its statements' SQL joined
 	// may not exceed MaxFileBytes.
 	Step []DeclarativeStatement `json:"step"`
+}
+
+// DeclaredHash identifies a version's declared schema: the identifier of the algorithm
+// that computed it and its digest. The run compares declared hashes but never computes
+// one.
+type DeclaredHash struct {
+	// Algorithm is 1-64 characters of a-z 0-9 . _ : -, starting with a letter or digit.
+	Algorithm string `json:"algorithm"`
+	// Digest is 1-256 characters of A-Z a-z 0-9 + / = . _ : -.
+	Digest string `json:"digest"`
+}
+
+var (
+	declaredAlgorithmPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:-]{0,63}$`)
+	declaredDigestPattern    = regexp.MustCompile(`^[A-Za-z0-9+/=._:-]{1,256}$`)
+)
+
+func (h DeclaredHash) valid() bool {
+	return declaredAlgorithmPattern.MatchString(h.Algorithm) && declaredDigestPattern.MatchString(h.Digest)
 }
 
 // DeclarativeStatement is one stored statement of a declarative step or create script,
@@ -53,35 +80,31 @@ type DeclarativeStatement struct {
 // maxTimeoutMs is the largest timeout PostgreSQL accepts, in milliseconds.
 const maxTimeoutMs = 1<<31 - 1
 
-// DeclarativeInput is what one declarative run applies, and the rules it follows.
+// DeclarativeInput is what one declarative run applies, and the rules it follows. Its
+// JSON encoding is the shape the package documentation shows.
 type DeclarativeInput struct {
 	// Target is the Ref of the version to reach.
-	Target string
+	Target string `json:"target"`
 	// Versions holds the target, its ancestors and every other version the database
 	// may be at: descendants of the target (an application rolled back) and versions of
 	// other lines (forks), so the run can tell those apart from drift. At most MaxFiles.
-	Versions []DeclarativeVersion
+	Versions []DeclarativeVersion `json:"versions"`
 	// CreateScript takes an empty database to the target's schema, one SQL statement
 	// per entry. It runs only on an empty database with an empty ledger. Like a step,
 	// at most MaxFileBytes of SQL.
-	CreateScript []DeclarativeStatement
-	// TargetCatalog, when set, is the target's canonical rows as ReadCatalog returns
-	// them, read on the PostgreSQL major of the target's Hash; they must hash to it, and
-	// may not exceed 64 MiB. When a first adoption is refused, the result then shows how
-	// the database differs from the target's schema (Result.Drift).
-	TargetCatalog StoredCatalog
+	CreateScript []DeclarativeStatement `json:"createScript"`
 	// Namespaces are the namespaces the schema owns; nil means ["public"]. They are
 	// what the catalog hash reads (see HashCatalog).
-	Namespaces []string
+	Namespaces []string `json:"namespaces,omitempty"`
 	// Approval is the rule for pending steps; it is required. The create script of an
 	// empty database is always approved.
-	Approval ApprovalRule
+	Approval ApprovalRule `json:"approval"`
 	// Approved names steps (version Refs) approved beyond the rule.
-	Approved []string
+	Approved []string `json:"approved,omitempty"`
 	// RunID identifies the run in the ledger, as ApplyInput.RunID.
-	RunID string
+	RunID string `json:"runId,omitempty"`
 	// Log receives one line per event, as ApplyInput.Log.
-	Log io.Writer
+	Log io.Writer `json:"-"`
 
 	hooks *applyHooks
 }
@@ -161,8 +184,8 @@ type declarative struct {
 	// chain is the target's line, oldest first, as far back as the input reaches.
 	chain  []*declVersion
 	create parsedStep
-	// targetCat is the target's rows from the input, or nil.
-	targetCat *catalog
+	// refs holds the reference schemas built so far, by declared hash.
+	refs map[DeclaredHash]*catalog
 }
 
 type declVersion struct {
@@ -170,6 +193,10 @@ type declVersion struct {
 	// onChain is the version's index in chain, or -1.
 	onChain int
 	step    parsedStep
+	// declared is the declared schema, parsed; nil when the input has none.
+	declared []Statement
+	// ref is the reference schema built from declared, once built.
+	ref *catalog
 }
 
 // parsedStep is a stored statement list, checked and split like a migration file.
@@ -187,34 +214,50 @@ type parsedStep struct {
 // The run works like Apply - one session advisory lock, a fresh session per unit, the
 // ledger zentoris.schema_migrations, lock_timeout and bounded retries, the approval rule,
 // errors filtered so they never carry server text - and decides what to run from the
-// canonical catalog hash L of the owned namespaces, compared with the versions' hashes:
+// canonical catalog hash L of the owned namespaces (HashCatalog) and the schema the
+// ledger recorded (zentoris.schema_catalog: a version and its hash on this database):
 //
-//   - L is the target's: nothing runs.
-//   - L is an ancestor's: the steps after it run in order (the latest ancestor, when
-//     several have that hash).
-//   - L is a descendant's: nothing runs; the result notes that the schema is ahead.
-//   - L is a version's of another line: refused, naming where the lines fork.
-//   - L is no version's: drift, refused; when the ledger recorded a schema, the result
-//     lists the difference between it and the database (Result.Drift), computed over
-//     the rows the hash reads.
+//   - L is not the recorded hash: drift, refused; the result lists the difference
+//     between the recorded schema and the database (Result.Drift), computed over the
+//     rows the hash reads.
+//   - The recorded version is the target, or has the target's declared hash: nothing
+//     runs.
+//   - It is an ancestor, or has an ancestor's declared hash: the steps after it run in
+//     order (after the latest such ancestor).
+//   - It is a descendant: nothing runs; the result notes that the schema is ahead.
+//   - It is a version of another line: refused, naming where the lines fork.
+//   - The lineage does not list it: refused.
 //
-// With an empty ledger, a database holding objects adopts by hash: the version L
-// matches (the target or an ancestor) is recorded, and the run goes on from there;
-// anything else is refused, with the difference from TargetCatalog when it is given. An
-// empty database runs the create script and records the target; empty means the owned
-// namespaces hold no relation, routine or type (an extension's members aside), no owned
-// namespace other than public exists and the ledger is empty - objects in other
-// namespaces do not count. Before each step the run checks that the database is still
-// at the step's parent; a database that moved is refused with the difference.
+// A database holding objects whose ledger records no schema (or one read on another
+// PostgreSQL major) is compared with the target's reference schema: when L is its hash
+// the target is recorded (an adoption, when the ledger is empty); anything else is
+// refused, with the difference from the reference. An empty database runs the create
+// script; empty means the owned namespaces hold no relation, routine or type (an
+// extension's members aside), no owned namespace other than public exists and the
+// ledger is empty - objects in other namespaces do not count. Before each step the run
+// checks that the database still has the hash recorded for the step's parent; a database
+// that moved is refused with the difference.
 //
-// Every step that ends is checked: it is recorded only when the schema has the
-// version's hash, and the ledger then records that hash and the rows it was computed
-// from (zentoris.schema_catalog), the baseline the next run's drift difference is shown
-// against. A step whose statements cannot all run in one transaction (CREATE INDEX
-// CONCURRENTLY, ...) runs like a txmode none file, records the schema each part left,
-// and resumes by position, without regenerating anything, only when the database still
-// has that schema; otherwise the run is refused with the difference (DriftResult.Step).
-// A step whose statements all ran without producing the version's hash is refused: a
+// Every step is verified against its version's reference schema: before the first
+// statement of a run touches the database, the run replays the declared schema
+// (DeclarativeVersion.Declared) of each version whose step it applies, statement by
+// statement, on a scratch database of the same server, created from template0 with the
+// database's encoding and locale and named by a fixed prefix and the database's OID, and
+// reads its hash; the scratch database is dropped again, and any an earlier run left is
+// removed when the next run starts. A reference is built once per declared hash, and not
+// at all when nothing is pending. The run's role needs CREATEDB for it; without it the
+// run is refused with CodeNoCreateDB, and a declared schema that fails on the scratch
+// database with CodeDeclaredFailed, both before anything was applied.
+//
+// A step is recorded only when the schema has its reference's hash, read inside the
+// transaction that records it, and the ledger then records that hash and the rows it was
+// computed from, the baseline the next run's parent check and drift difference use, and
+// Result.Recorded reports it. A step whose statements cannot all run in one transaction
+// (CREATE INDEX CONCURRENTLY, ALTER TYPE ... ADD VALUE, ...) runs like a txmode none
+// file, records the schema each part left, and resumes by position, without
+// regenerating anything, only when the database still has that schema; otherwise the run
+// is refused with the difference (DriftResult.Step). A step whose statements all ran
+// without producing its reference's hash is refused with CodeStepMismatch: a
 // transactional one is rolled back; any other stays partly applied and the ledger
 // records that, so every later run refuses it the same way, with the live hash and the
 // difference from the schema before the step, until the owned namespaces have the
@@ -227,9 +270,12 @@ type parsedStep struct {
 // the statement that removes it. Default privileges of other roles are not checked, and
 // those set IN SCHEMA for an owned namespace are part of the hash.
 //
-// Every migration session runs with check_function_bodies off, so a function body may
-// name an object a later statement creates. A grant to a role the database does not have
-// fails its step.
+// Every migration session, and every replay of a declared schema, runs with
+// search_path public, TimeZone UTC, DateStyle 'ISO, MDY' and check_function_bodies off
+// (pinnedSettings), whatever the database's or role's defaults, so a statement resolves
+// names and reads constants the same way on both, and a function body may name an object
+// a later statement creates. A grant to a role the database does not have fails its
+// step, and the replay of a declared schema holding one.
 func ApplyDeclarative(ctx context.Context, db *sql.DB, in DeclarativeInput) (Result, error) {
 	start := time.Now()
 	r := &runner{in: ApplyInput{Approval: in.Approval, Approved: in.Approved, RunID: in.RunID, Log: in.Log, hooks: in.hooks},
@@ -263,29 +309,34 @@ func (r *runner) validateDeclarative() bool {
 		r.refuse(errs...)
 		return false
 	}
-	total := stepBytes(in.CreateScript)
+	total, declaredTotal := stepBytes(in.CreateScript), 0
 	for _, v := range in.Versions {
 		n := stepBytes(v.Step)
 		total += n
 		if n > MaxFileBytes {
 			errs = append(errs, RunError{File: v.Ref, Message: fmt.Sprintf("the step is %d bytes; the limit is %d", n, MaxFileBytes)})
 		}
+		declaredTotal += declaredBytes(v.Declared)
 	}
 	if total > MaxTotalBytes {
 		errs = append(errs, RunError{Message: fmt.Sprintf("the lineage's steps and create script total %d bytes; the limit is %d", total, MaxTotalBytes)})
+	}
+	if declaredTotal > MaxTotalBytes {
+		errs = append(errs, RunError{Message: fmt.Sprintf("the lineage's declared schemas total %d bytes; the limit is %d", declaredTotal, MaxTotalBytes)})
 	}
 	if len(errs) > 0 {
 		r.refuse(errs...)
 		return false
 	}
 	d.byRef = map[string]*declVersion{}
+	d.refs = map[DeclaredHash]*catalog{}
 	badRefs, badHashes := 0, 0
 	for _, v := range in.Versions {
 		if !refPattern.MatchString(v.Ref) || (v.Parent != "" && !refPattern.MatchString(v.Parent)) {
 			badRefs++
 			continue
 		}
-		if !digestPattern.MatchString(v.Hash.Digest) {
+		if !v.DeclaredHash.valid() {
 			badHashes++
 		}
 		if d.byRef[v.Ref] != nil {
@@ -298,7 +349,7 @@ func (r *runner) validateDeclarative() bool {
 		errs = append(errs, RunError{Message: fmt.Sprintf("%d version refs are not valid: a ref is 1-128 characters of A-Z a-z 0-9 . _ : -, starting with a letter or digit", badRefs)})
 	}
 	if badHashes > 0 {
-		errs = append(errs, RunError{Message: fmt.Sprintf("%d version hashes are not sha256:<64 hex digits>", badHashes)})
+		errs = append(errs, RunError{Message: fmt.Sprintf("%d declared hashes are not valid: an algorithm is 1-64 characters of a-z 0-9 . _ : -, a digest 1-256 characters of A-Z a-z 0-9 + / = . _ : -", badHashes)})
 	}
 	d.target = d.byRef[in.Target]
 	if d.target == nil {
@@ -329,29 +380,82 @@ func (r *runner) validateDeclarative() bool {
 		}
 		v.step = step
 	}
+	for _, ref := range sortedRefs(d.byRef) {
+		v := d.byRef[ref]
+		if v.Declared == nil {
+			continue
+		}
+		declared, msg := parseDeclared(v.Declared)
+		if msg != "" {
+			errs = append(errs, RunError{File: declaredName(v.Ref), Message: "the declared schema is refused: " + msg})
+		}
+		v.declared = declared
+	}
+	if d.target.Declared == nil {
+		errs = append(errs, RunError{Message: "the target's declared schema is missing; the run verifies every step against it"})
+	}
 	create, msg := parseStep(in.CreateScript)
 	if msg != "" {
 		errs = append(errs, RunError{File: "create:" + d.target.Ref, Message: "the create script is refused: " + msg})
 	}
 	d.create = create
-	if h := d.target.Hash; h.Algorithm != CatalogHashAlgorithm {
-		errs = append(errs, RunError{Message: fmt.Sprintf("the target's hash was computed with catalog hash algorithm %d; this runner computes algorithm %d", h.Algorithm, CatalogHashAlgorithm)})
-	} else if in.TargetCatalog != nil {
-		c := catalogFrom(h.ServerMajor, in.TargetCatalog)
-		switch {
-		case storedSize(in.TargetCatalog) > maxStoredCatalogBytes:
-			errs = append(errs, RunError{Message: fmt.Sprintf("the target's catalog rows exceed %d bytes", maxStoredCatalogBytes)})
-		case c.hash() != h:
-			errs = append(errs, RunError{Message: "the target's catalog rows do not hash to the target's hash"})
-		default:
-			d.targetCat = c
-		}
-	}
 	if len(errs) > 0 {
 		r.refuse(errs...)
 		return false
 	}
 	return true
+}
+
+// sortedRefs returns the refs of byRef in byte-wise order, so errors come in a stable order.
+func sortedRefs(byRef map[string]*declVersion) []string {
+	refs := make([]string, 0, len(byRef))
+	for ref := range byRef {
+		refs = append(refs, ref)
+	}
+	slices.Sort(refs)
+	return refs
+}
+
+// declaredName names a version's declared schema in an error.
+func declaredName(ref string) string { return "declared:" + ref }
+
+// declaredBytes is the size of a declared schema as parseDeclared joins it.
+func declaredBytes(stmts []string) int {
+	n := 0
+	for _, s := range stmts {
+		n += len(s) + len("\n;\n")
+	}
+	return n
+}
+
+// parseDeclared checks a declared schema as one txmode none migration file, whose
+// statements each run in their own transaction: one statement per entry, and no session
+// setting or transaction control, which would change how the statements after it replay.
+func parseDeclared(stmts []string) ([]Statement, string) {
+	for i, s := range stmts {
+		got, err := Split(s)
+		if err != nil || len(got) != 1 {
+			return nil, fmt.Sprintf("statement %d must hold exactly one SQL statement", i+1)
+		}
+	}
+	var b strings.Builder
+	b.WriteString("-- zentoris:txmode none\n;\n")
+	for _, s := range stmts {
+		b.WriteString(s)
+		b.WriteString("\n;\n")
+	}
+	rep, parsed := analyzeFile("declared.sql", []byte(b.String()))
+	if rep.Refused {
+		f := rep.Refusals[0]
+		if f.Statement > 0 {
+			return nil, fmt.Sprintf("statement %d: %s", f.Statement, f.Message)
+		}
+		return nil, f.Message
+	}
+	if len(parsed) != len(stmts) {
+		return nil, "every entry must hold exactly one SQL statement"
+	}
+	return parsed, ""
 }
 
 // stepBytes is the size of a stored statement list as parseStep joins it.
@@ -454,6 +558,9 @@ func (r *runner) declarativeSession(ctx context.Context) {
 	d := r.decl
 	var pl declPlan
 	if err := r.unit(ctx, true, func() error {
+		if err := r.sweepScratch(ctx); err != nil {
+			return err
+		}
 		var err error
 		if pl.led, err = readLedger(ctx, r); err != nil {
 			return err
@@ -495,10 +602,10 @@ func (r *runner) declarativeSession(ctx context.Context) {
 	live := pl.live.hash()
 	lin := &LineageResult{Live: &live}
 	r.res.Lineage = lin
-	if live.ServerMajor != d.target.Hash.ServerMajor {
-		r.refuse(RunError{Message: fmt.Sprintf("the versions were hashed on PostgreSQL %d and the database runs PostgreSQL %d; hashes compare only within one major",
-			d.target.Hash.ServerMajor, live.ServerMajor)})
-		return
+	if pl.base != nil && pl.base.hash.ServerMajor != live.ServerMajor {
+		r.logf("the schema the ledger recorded was read on PostgreSQL %d and the database runs PostgreSQL %d; it is ignored",
+			pl.base.hash.ServerMajor, live.ServerMajor)
+		pl.base = nil
 	}
 	for _, row := range pl.led.rows {
 		r.expect[row.name] = true
@@ -529,6 +636,9 @@ func (r *runner) declarativeSession(ctx context.Context) {
 			}
 		}
 		resume = &p
+		if !r.references(ctx, []*declVersion{p.version}) {
+			return
+		}
 		if action = r.resumeCheck(p, pl.base, pl.live); action == resumeRefused {
 			return
 		}
@@ -536,19 +646,37 @@ func (r *runner) declarativeSession(ctx context.Context) {
 		if action != resumeSettle {
 			pending = append([]declPending{p}, pending...)
 		}
-	default:
-		if pl.empty {
-			lin.Match = LineageEmpty
-			r.res.EmptyDatabase = true
-			r.logf("empty database: the create script of %s runs", d.target.Ref)
-			pending = []declPending{{
-				pendingStep: pendingStep{mig: migration{Name: ledgerName(kindDeclarativeCreate, d.target.Ref, r.in.RunID), Checksum: d.create.checksum,
-					Transactional: d.create.transactional, Statements: d.create.stmts}, destructive: d.create.destructive},
-				display: "create:" + d.target.Ref, kind: kindDeclarativeCreate, version: d.target,
-			}}
-			break
+	case pl.empty:
+		lin.Match = LineageEmpty
+		r.res.EmptyDatabase = true
+		r.logf("empty database: the create script of %s runs", d.target.Ref)
+		pending = []declPending{{
+			pendingStep: pendingStep{mig: migration{Name: ledgerName(kindDeclarativeCreate, d.target.Ref, r.in.RunID), Checksum: d.create.checksum,
+				Transactional: d.create.transactional, Statements: d.create.stmts}, destructive: d.create.destructive},
+			display: "create:" + d.target.Ref, kind: kindDeclarativeCreate, version: d.target,
+		}}
+	case pl.base == nil || pl.base.version == "":
+		// No schema recorded: only the target's own reference schema identifies it.
+		if !r.references(ctx, []*declVersion{d.target}) {
+			return
 		}
-		m, v, fork := d.match(live)
+		if d.target.ref.hash() != live {
+			lin.Match = LineageNone
+			msg := "the database holds objects in its owned namespaces, the ledger records no schema of the lineage and the schema is not the target's, so it cannot be adopted; bring the owned namespaces to the target's schema first"
+			if len(pl.led.rows) > 0 {
+				msg = "the ledger records no schema to compare the database with, and the schema is not the target's; bring the owned namespaces to the target's schema"
+			}
+			r.refuseAdoption(msg, pl.live)
+			return
+		}
+		lin.Match, lin.Version = LineageTarget, d.target.Ref
+		adopt = d.target
+	case pl.base.hash != live:
+		lin.Match = LineageNone
+		r.refuseDrift(pl.base, pl.live)
+		return
+	default:
+		m, v, fork := d.locate(pl.base.version)
 		lin.Match = m
 		if v != nil {
 			lin.Version = v.Ref
@@ -559,18 +687,19 @@ func (r *runner) declarativeSession(ctx context.Context) {
 		firstAdoption := len(pl.led.rows) == 0
 		switch m {
 		case LineageTarget, LineageAncestor:
-			if firstAdoption || pl.base == nil || pl.base.hash != live {
+			if firstAdoption {
 				adopt = v
 			}
 			pending = r.stepsAfter(v)
 		case LineageDescendant:
 			if firstAdoption {
-				r.refuseAdoption(fmt.Sprintf("the database's schema is version %s's, which follows the target %s, and the ledger is empty: a database is adopted only at the target or one of its ancestors; run with %s or a later version as the target",
-					v.Ref, d.target.Ref, v.Ref), pl.live)
+				r.refuse(RunError{Message: fmt.Sprintf("the database's schema is version %s's, which follows the target %s, and the ledger is empty: a database is adopted only at the target or one of its ancestors; run with %s or a later version as the target",
+					v.Ref, d.target.Ref, v.Ref)})
 				return
 			}
 			r.res.Notes = append(r.res.Notes, Finding{Rule: noteSchemaAhead,
 				Message: fmt.Sprintf("the schema is ahead of the target: the database is at version %s, which follows %s; nothing was applied", v.Ref, d.target.Ref)})
+			r.res.Recorded = append(r.res.Recorded, RecordedVersion{Version: v.Ref, CatalogHash: live})
 			r.res.Verdict = VerdictUpToDate
 			r.logf("schema is ahead: the database is at %s; nothing to apply", v.Ref)
 			return
@@ -581,19 +710,10 @@ func (r *runner) declarativeSession(ctx context.Context) {
 			} else {
 				msg += "; the lines share no version"
 			}
-			msg += "; a run never crosses from one line to another"
-			if firstAdoption {
-				r.refuseAdoption(msg, pl.live)
-				return
-			}
-			r.refuse(RunError{Message: msg})
+			r.refuse(RunError{Message: msg + "; a run never crosses from one line to another"})
 			return
 		default:
-			if firstAdoption {
-				r.refuseAdoption("the database holds objects in its owned namespaces and their schema matches no version of the lineage, so it cannot be adopted; bring the owned namespaces to a version's schema first", pl.live)
-				return
-			}
-			r.refuseDrift(pl.base, pl.live)
+			r.refuse(RunError{Message: fmt.Sprintf("the ledger records the schema of version %s, which the lineage does not list; run with a lineage that does", pl.base.version)})
 			return
 		}
 	}
@@ -609,11 +729,27 @@ func (r *runner) declarativeSession(ctx context.Context) {
 	if r.res.Verdict == VerdictNeedsApproval {
 		return
 	}
+	// Every reference is built before the first statement touches the database.
+	versions := make([]*declVersion, len(pending))
+	for i, p := range pending {
+		versions[i] = p.version
+	}
+	if !r.references(ctx, versions) {
+		return
+	}
+	parent := live
+	for i := range pending {
+		if p := &pending[i]; p.kind == kindDeclarativeStep && !p.resumed {
+			h := parent
+			p.parent = &h
+		}
+		parent = pending[i].version.ref.hash()
+	}
 
 	if !pl.led.exists || !pl.baseTable || adopt != nil || pl.empty {
 		var adoptRow *ledgerRow
 		if adopt != nil && len(pl.led.rows) == 0 {
-			adoptRow = &ledgerRow{name: ledgerName(kindDeclarativeAdopted, adopt.Ref, r.in.RunID), checksum: adopt.Hash.Digest, kind: kindDeclarativeAdopted}
+			adoptRow = &ledgerRow{name: ledgerName(kindDeclarativeAdopted, adopt.Ref, r.in.RunID), checksum: live.Digest, kind: kindDeclarativeAdopted}
 		}
 		var base *catalog
 		baseRef := ""
@@ -647,6 +783,7 @@ func (r *runner) declarativeSession(ctx context.Context) {
 	if len(pending) == 0 {
 		r.res.Verdict = cmp.Or(r.res.Verdict, VerdictUpToDate)
 		if r.res.Verdict == VerdictUpToDate {
+			r.res.Recorded = append(r.res.Recorded, RecordedVersion{Version: d.target.Ref, CatalogHash: live})
 			r.logf("up to date: the database is at %s", d.target.Ref)
 		}
 		return
@@ -686,6 +823,7 @@ func (r *runner) declarativeSession(ctx context.Context) {
 			return
 		}
 		r.res.Steps = append(r.res.Steps, step)
+		r.res.Recorded = append(r.res.Recorded, RecordedVersion{Version: v.Ref, CatalogHash: v.ref.hash()})
 		r.logf("applied %s: %d statements in %dms", step.Name, step.Statements, step.DurationMs)
 	}
 	r.res.Pending = []PendingStep{}
@@ -737,42 +875,34 @@ func (r *runner) renameFile(ledgerName, display string) {
 	}
 }
 
-// match relates the live hash to the lineage: the target first, then the latest
-// ancestor with that hash, then a descendant, then a version of another line (with the
-// last version its line shares with the target's).
-func (d *declarative) match(live CatalogHash) (LineageMatch, *declVersion, *declVersion) {
-	if d.target.Hash == live {
+// locate relates the version the ledger records to the lineage: the target or a version
+// with its declared hash, then the latest ancestor with the recorded version's declared
+// hash, then a descendant, then a version of another line (with the last version its line
+// shares with the target's). A version the lineage does not list is LineageNone.
+func (d *declarative) locate(ref string) (LineageMatch, *declVersion, *declVersion) {
+	v := d.byRef[ref]
+	if v == nil {
+		return LineageNone, nil, nil
+	}
+	if v.DeclaredHash == d.target.DeclaredHash {
 		return LineageTarget, d.target, nil
 	}
 	for i := len(d.chain) - 2; i >= 0; i-- {
-		if d.chain[i].Hash == live {
+		if d.chain[i].DeclaredHash == v.DeclaredHash {
 			return LineageAncestor, d.chain[i], nil
 		}
 	}
-	var diverged *declVersion
-	for _, in := range d.in.Versions {
-		v := d.byRef[in.Ref]
-		if v == nil || v.onChain >= 0 || v.Hash != live {
-			continue
-		}
-		for p := d.byRef[v.Parent]; p != nil; p = d.byRef[p.Parent] {
-			if p == d.target {
-				return LineageDescendant, v, nil
-			}
-		}
-		if diverged == nil {
-			diverged = v
+	for p := d.byRef[v.Parent]; p != nil; p = d.byRef[p.Parent] {
+		if p == d.target {
+			return LineageDescendant, v, nil
 		}
 	}
-	if diverged != nil {
-		for p := d.byRef[diverged.Parent]; p != nil; p = d.byRef[p.Parent] {
-			if p.onChain >= 0 {
-				return LineageDiverged, diverged, p
-			}
+	for p := d.byRef[v.Parent]; p != nil; p = d.byRef[p.Parent] {
+		if p.onChain >= 0 {
+			return LineageDiverged, v, p
 		}
-		return LineageDiverged, diverged, nil
 	}
-	return LineageNone, nil, nil
+	return LineageDiverged, v, nil
 }
 
 // stepsAfter returns the steps of the target's line after version v (on the line).
@@ -781,11 +911,10 @@ func (r *runner) stepsAfter(v *declVersion) []declPending {
 	chain := r.decl.chain
 	for i := v.onChain + 1; i < len(chain); i++ {
 		w := chain[i]
-		parent := chain[i-1].Hash
 		out = append(out, declPending{
 			pendingStep: pendingStep{mig: migration{Name: ledgerName(kindDeclarativeStep, w.Ref, r.in.RunID), Checksum: w.step.checksum,
 				Transactional: w.step.transactional, Statements: w.step.stmts}, destructive: w.step.destructive},
-			display: w.Ref, kind: kindDeclarativeStep, version: w, parent: &parent, parentRef: chain[i-1].Ref,
+			display: w.Ref, kind: kindDeclarativeStep, version: w, parentRef: chain[i-1].Ref,
 		})
 	}
 	return out
@@ -838,10 +967,7 @@ func (r *runner) resumeCheck(p declPending, base *baselineRecord, live *catalog)
 	n := len(p.mig.Statements)
 	lh := live.hash()
 	var parent *CatalogHash
-	switch {
-	case p.kind == kindDeclarativeStep:
-		parent = &r.decl.chain[p.version.onChain-1].Hash
-	case base != nil && base.version == "":
+	if base != nil && base.version == p.parentRef {
 		parent = &base.hash
 	}
 	var prog *stepProgress
@@ -851,7 +977,7 @@ func (r *runner) resumeCheck(p declPending, base *baselineRecord, live *catalog)
 	switch {
 	case prog != nil && !prog.mismatch && lh == prog.hash:
 		return resumeGoOn
-	case lh == p.version.Hash:
+	case lh == p.version.ref.hash():
 		return resumeSettle
 	case prog != nil && prog.mismatch && lh == prog.hash:
 		r.refuseMismatch(p, p.done, live, base)
@@ -898,6 +1024,7 @@ func (r *runner) settleStep(ctx context.Context, p declPending, done int) bool {
 	n := len(p.mig.Statements)
 	r.res.Steps = append(r.res.Steps, StepResult{Name: p.display, Checksum: p.mig.Checksum, Destructive: p.destructive,
 		Statements: n, ResumedFrom: n, DurationMs: time.Since(begin).Milliseconds()})
+	r.res.Recorded = append(r.res.Recorded, RecordedVersion{Version: p.version.Ref, CatalogHash: p.version.ref.hash()})
 	r.res.Verdict = VerdictApplied
 	r.logf("recorded %s: the schema already has version %s's hash", p.display, p.version.Ref)
 	return true
@@ -906,27 +1033,20 @@ func (r *runner) settleStep(ctx context.Context, p declPending, done int) bool {
 // restartStep starts a partly applied step over, on the schema of its parent.
 func (r *runner) restartStep(ctx context.Context, p *declPending, done int) bool {
 	parentRef := p.parentRef
-	var parent CatalogHash
-	if p.kind == kindDeclarativeStep {
-		parent = r.decl.chain[p.version.onChain-1].Hash
-	}
 	err := r.retry(ctx, p.mig.Name, true, func() (int, error) {
 		return 0, r.inTx(ctx, func() error {
 			if err := r.guard(ctx, p.mig.Name, statusRunning, done); err != nil {
 				return err
 			}
-			if p.kind != kindDeclarativeStep {
-				base, _, err := r.readBaseline(ctx)
-				if err != nil || base == nil {
-					return cmp.Or(err, runnerErrorf("the schema the ledger recorded was removed during the run"))
-				}
-				parent = base.hash
+			base, _, err := r.readBaseline(ctx)
+			if err != nil || base == nil {
+				return cmp.Or(err, runnerErrorf("the schema the ledger recorded was removed during the run"))
 			}
 			cat, err := readCatalog(ctx, r.catalogQuery(), r.decl.ns)
 			if err != nil {
 				return err
 			}
-			if cat.hash() != parent {
+			if base.version != parentRef || cat.hash() != base.hash {
 				return &hashMismatch{}
 			}
 			if err := r.ledgerWrite(ctx, p.mig.Name, resetRunning, p.mig.Name, statementsDigest(nil), p.mig.Checksum, r.in.RunID); err != nil {
@@ -1014,7 +1134,7 @@ func (r *runner) refuseDrift(base *baselineRecord, live *catalog) {
 // refuseAdoption refuses a database the run cannot adopt; with the target's rows in the
 // input, the result shows how the database differs from the target's schema.
 func (r *runner) refuseAdoption(msg string, live *catalog) {
-	if c := r.decl.targetCat; c != nil {
+	if c := r.decl.target.ref; c != nil {
 		r.res.Drift = driftResult(r.decl.target.Ref, c, live)
 		msg += " (see drift: how the database differs from the target's schema)"
 	}
@@ -1075,9 +1195,9 @@ func (r *runner) refuseMismatch(p declPending, done int, live *catalog, base *ba
 	}
 	var msg string
 	if p.mig.Transactional {
-		msg = fmt.Sprintf("%s does not produce version %s's schema: after its %d statements, run in one transaction, the schema did not have the version's hash, so the transaction was rolled back and nothing was recorded", what, v.Ref, n)
+		msg = fmt.Sprintf("%s does not produce version %s's schema: after its %d statements, run in one transaction, the schema did not have the hash of the version's reference schema, so the transaction was rolled back and nothing was recorded", what, v.Ref, n)
 	} else {
-		msg = fmt.Sprintf("%s does not produce version %s's schema: after all %d statements the schema does not have the version's hash, so the step stays partly applied at statement %d of %d and is not recorded as applied", what, v.Ref, n, done, n)
+		msg = fmt.Sprintf("%s does not produce version %s's schema: after all %d statements the schema does not have the hash of the version's reference schema, so the step stays partly applied at statement %d of %d and is not recorded as applied", what, v.Ref, n, done, n)
 	}
 	if base != nil && base.hash != lh {
 		r.res.Drift = driftResult(base.version, base.cat, live)
@@ -1092,9 +1212,9 @@ func (r *runner) refuseMismatch(p declPending, done int, live *catalog, base *ba
 	case r.res.Drift != nil:
 		msg += "; the schema also changed apart from the step: undo those changes and run again"
 	default:
-		msg += "; the stored step or the version's hash is wrong, and every run refuses it the same way"
+		msg += "; on this database the stored step does not produce the version's declared schema, and every run refuses it the same way"
 	}
-	r.refuse(RunError{File: p.display, Message: msg})
+	r.refuse(RunError{File: p.display, Message: msg, Code: CodeStepMismatch})
 }
 
 // readLiveCatalog reads the owned namespaces' catalog in the current session, in
@@ -1138,13 +1258,16 @@ func (r *runner) readCatalogTx(ctx context.Context) (*catalog, error) {
 }
 
 // catalogQuery reads the catalog through the current unit's session.
-func (r *runner) catalogQuery() catalogQuery {
+func (r *runner) catalogQuery() catalogQuery { return sessionCatalogQuery(r.pc) }
+
+// sessionCatalogQuery reads the catalog through session pc.
+func sessionCatalogQuery(pc *pgconn.PgConn) catalogQuery {
 	return func(ctx context.Context, q string, namespaces []string) ([]catalogRow, error) {
 		var params [][]byte
 		if namespaces != nil {
 			params = [][]byte{[]byte(textArray(namespaces))}
 		}
-		res := r.pc.ExecParams(ctx, q, params, nil, nil, nil).Read()
+		res := pc.ExecParams(ctx, q, params, nil, nil, nil).Read()
 		if res.Err != nil {
 			if ctx.Err() != nil {
 				return nil, fmt.Errorf("%w: %w", ctx.Err(), res.Err)
@@ -1172,14 +1295,14 @@ func textArray(items []string) string {
 }
 
 // recordVersion runs in the transaction that records a step as applied: it returns a
-// hashMismatch unless the schema now has version v's hash, and records v's catalog as
-// the baseline.
+// hashMismatch unless the schema now has the hash of version v's reference schema, and
+// records v's catalog as the baseline.
 func (r *runner) recordVersion(ctx context.Context, v *declVersion) error {
 	cat, err := readCatalog(ctx, r.catalogQuery(), r.decl.ns)
 	if err != nil {
 		return err
 	}
-	if cat.hash() != v.Hash {
+	if cat.hash() != v.ref.hash() {
 		return &hashMismatch{}
 	}
 	return r.writeBaseline(ctx, v.Ref, cat)
