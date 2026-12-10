@@ -428,9 +428,7 @@ func declaredBytes(stmts []string) int {
 	return n
 }
 
-// parseDeclared checks a declared schema as one txmode none migration file, whose
-// statements each run in their own transaction: one statement per entry, and no session
-// setting or transaction control, which would change how the statements after it replay.
+// parseDeclared checks a declared schema as a txmode none file, so nothing changes how later statements replay.
 func parseDeclared(stmts []string) ([]Statement, string) {
 	for i, s := range stmts {
 		got, err := Split(s)
@@ -875,10 +873,7 @@ func (r *runner) renameFile(ledgerName, display string) {
 	}
 }
 
-// locate relates the version the ledger records to the lineage: the target or a version
-// with its declared hash, then the latest ancestor with the recorded version's declared
-// hash, then a descendant, then a version of another line (with the last version its line
-// shares with the target's). A version the lineage does not list is LineageNone.
+// locate places the recorded version by declared hash: target, latest ancestor, descendant, then fork.
 func (d *declarative) locate(ref string) (LineageMatch, *declVersion, *declVersion) {
 	v := d.byRef[ref]
 	if v == nil {
@@ -903,6 +898,12 @@ func (d *declarative) locate(ref string) (LineageMatch, *declVersion, *declVersi
 		}
 	}
 	return LineageDiverged, v, nil
+}
+
+// sameSchema reports whether versions a and b ("" for the empty database) have one schema.
+func (d *declarative) sameSchema(a, b string) bool {
+	va, vb := d.byRef[a], d.byRef[b]
+	return a == b || va != nil && vb != nil && va.DeclaredHash == vb.DeclaredHash
 }
 
 // stepsAfter returns the steps of the target's line after version v (on the line).
@@ -967,7 +968,7 @@ func (r *runner) resumeCheck(p declPending, base *baselineRecord, live *catalog)
 	n := len(p.mig.Statements)
 	lh := live.hash()
 	var parent *CatalogHash
-	if base != nil && base.version == p.parentRef {
+	if base != nil && r.decl.sameSchema(base.version, p.parentRef) {
 		parent = &base.hash
 	}
 	var prog *stepProgress
@@ -1046,7 +1047,7 @@ func (r *runner) restartStep(ctx context.Context, p *declPending, done int) bool
 			if err != nil {
 				return err
 			}
-			if base.version != parentRef || cat.hash() != base.hash {
+			if !r.decl.sameSchema(base.version, parentRef) || cat.hash() != base.hash {
 				return &hashMismatch{}
 			}
 			if err := r.ledgerWrite(ctx, p.mig.Name, resetRunning, p.mig.Name, statementsDigest(nil), p.mig.Checksum, r.in.RunID); err != nil {

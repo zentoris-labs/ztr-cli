@@ -213,30 +213,71 @@ func TestDeclarativeSameDeclaredHashIsTheSameSchema(t *testing.T) {
 
 func TestDeclarativeReferenceKeepsTheDatabaseEncodingAndLocale(t *testing.T) {
 	testDatabaseURL(t)
+	for _, c := range []struct{ name, options, encoding string }{
+		{"libc", "ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'", "LATIN1"},
+		{"icu", "ENCODING 'UTF8' LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C.UTF-8'", "UTF8"},
+		{"builtin", "ENCODING 'UTF8' LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8' LOCALE 'C.UTF-8'", "UTF8"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := newTestDB(t)
+			if c.name == "builtin" && mustHash(t, d.db, nil).ServerMajor < 17 {
+				t.Skip("the builtin locale provider needs PostgreSQL 17")
+			}
+			name := "ztr_locale_" + randomHex(6)
+			if _, err := d.admin.Exec("CREATE DATABASE " + name + " TEMPLATE template0 " + c.options); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = d.admin.Exec("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)") })
+			u, err := neturl.Parse(testDatabaseURL(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			u.Path = "/" + name
+			db, err := Open(context.Background(), u.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			l := &testDB{t: t, db: db, other: db}
+			schema := []string{"CREATE TABLE public.labels (s varchar(3) DEFAULT '\u00e7\u00e9' CHECK (s > '\u00e9'))"}
+			in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
+				{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema)},
+			}, CreateScript: stmts(schema)}
+			r := l.declare(in)
+			wantVerdict(t, r, VerdictApplied)
+			wantEqual(t, "encoding", l.strings(`SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()`), []string{c.encoding})
+		})
+	}
+}
+
+func TestDeclarativeRestartsAfterAVersionOfTheSameSchema(t *testing.T) {
+	f := fixture(t)
 	d := newTestDB(t)
-	name := "ztr_latin1_" + randomHex(6)
-	if _, err := d.admin.Exec("CREATE DATABASE " + name + " TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'"); err != nil {
-		t.Fatal(err)
+	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+	// v1same changes no schema, so the ledger keeps recording v1 under it.
+	versions := []DeclarativeVersion{
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: createScript(declV1), Step: stmts(declV1)},
+		{Ref: "v1same", Parent: "v1", DeclaredHash: declared("v1"), Declared: createScript(declV1), Step: stmts(nil)},
 	}
-	t.Cleanup(func() { _, _ = d.admin.Exec("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)") })
-	u, err := neturl.Parse(testDatabaseURL(t))
-	if err != nil {
-		t.Fatal(err)
+	wantVerdict(t, d.declare(DeclarativeInput{Target: "v1same", Versions: versions}), VerdictUpToDate)
+	wantEqual(t, "recorded", d.strings(`SELECT version FROM zentoris.schema_catalog`), []string{"v1"})
+
+	// Its child's step runs statement by statement and does not produce its declared schema.
+	in := DeclarativeInput{Target: "v2", Versions: append(versions,
+		DeclarativeVersion{Ref: "v2", Parent: "v1same", DeclaredHash: declared("v2"), Declared: createScript(declV1, declV2b), Step: stmts(declV2)})}
+	r := d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	wantEqual(t, "code", r.res.Errors[0].Code, CodeStepMismatch)
+
+	// Back at the parent's schema, the step starts over.
+	d.exec("DROP INDEX public.orders_total")
+	d.exec("DROP TABLE public.audit")
+	d.exec("ALTER TABLE public.orders DROP COLUMN total")
+	r = d.declare(in)
+	wantVerdict(t, r, VerdictRefused)
+	if !strings.Contains(r.log, "starting v2 over") || r.res.Errors[0].Code != CodeStepMismatch {
+		t.Fatalf("error %v, log:\n%s", r.err, r.log)
 	}
-	u.Path = "/" + name
-	db, err := Open(context.Background(), u.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	l := &testDB{t: t, db: db, other: db}
-	schema := []string{"CREATE TABLE public.labels (s varchar(3) DEFAULT '\u00e7\u00e9' CHECK (s > '\u00e9'))"}
-	in := DeclarativeInput{Target: "v1", Versions: []DeclarativeVersion{
-		{Ref: "v1", DeclaredHash: declared("v1"), Declared: schema, Step: stmts(schema)},
-	}, CreateScript: stmts(schema)}
-	r := l.declare(in)
-	wantVerdict(t, r, VerdictApplied)
-	wantEqual(t, "encoding", l.strings(`SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()`), []string{"LATIN1"})
 }
 
 func TestDeclarativeInputJSON(t *testing.T) {

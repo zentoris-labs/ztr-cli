@@ -12,14 +12,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// scratchPrefix starts the name of every scratch database a declarative run creates;
-// the live database's OID follows it, so a run removes only its own database's orphans.
+// scratchPrefix plus the live database's OID names scratch databases, so a run sweeps only its own orphans.
 const scratchPrefix = "zentoris_scratch_"
 
-// pinnedSettings are the session settings every declarative migration session and every
-// replay of a declared schema runs under, so that names resolve and constants parse the
-// same way on the live and the scratch database, whatever the database's or role's
-// defaults.
+// pinnedSettings make names resolve and constants parse alike on the live and the scratch database.
 var pinnedSettings = [][2]string{
 	{"search_path", "public"},
 	{"TimeZone", "UTC"},
@@ -40,9 +36,7 @@ func pinSettings(ctx context.Context, c *pgconn.PgConn) error {
 // scratchDropTimeout bounds dropping a scratch database after the run's context ended.
 const scratchDropTimeout = 30 * time.Second
 
-// sweepScratch removes, at the start of a declarative run, the scratch databases an
-// earlier run of this database left behind. The run holds the database's run lock, so
-// none of them is in use. One that cannot be dropped is left for a later run.
+// sweepScratch drops earlier runs' scratch databases; the held run lock means none is in use.
 func (r *runner) sweepScratch(ctx context.Context) error {
 	rows, err := r.query(ctx, `SELECT oid::pg_catalog.text FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()`)
 	if err != nil {
@@ -71,8 +65,7 @@ WHERE pg_catalog.starts_with(datname::pg_catalog.text, $1) ORDER BY 1`, r.scratc
 	return nil
 }
 
-// dropScratch drops scratch database name; name is always one the run generated or read
-// with its prefix, so it is quoted but never caller text.
+// dropScratch drops scratch database name, which the run generated or listed by its prefix.
 func dropScratch(name string) string {
 	return `DROP DATABASE IF EXISTS ` + quoteIdent(name) + ` WITH (FORCE)`
 }
@@ -88,21 +81,19 @@ func quoteIdent(s string) string {
 	return string(append(out, '"'))
 }
 
-// createScratchQuery renders, on the server, the CREATE DATABASE of a scratch database
-// ($1) with the encoding and locale of the current database, from template0; one query
-// per range of server majors, whose pg_database columns differ.
+// createScratchQuery renders CREATE DATABASE $1 with the current database's encoding and locale, per major.
 func createScratchQuery(major int) string {
 	base := `pg_catalog.format('CREATE DATABASE %I TEMPLATE template0 ENCODING %L LC_COLLATE %L LC_CTYPE %L', $1::pg_catalog.text,
 	pg_catalog.pg_encoding_to_char(encoding), datcollate, datctype)`
 	switch {
 	case major >= 17:
 		base += ` OPERATOR(pg_catalog.||) CASE datlocprovider
-		WHEN 'i' THEN pg_catalog.format(' LOCALE_PROVIDER icu ICU_LOCALE %L', datlocale) OPERATOR(pg_catalog.||) coalesce(pg_catalog.format(' ICU_RULES %L', daticurules), '')
+		WHEN 'i' THEN pg_catalog.format(' LOCALE_PROVIDER icu ICU_LOCALE %L', datlocale) OPERATOR(pg_catalog.||) CASE WHEN daticurules IS NOT NULL THEN pg_catalog.format(' ICU_RULES %L', daticurules) ELSE '' END
 		WHEN 'b' THEN pg_catalog.format(' LOCALE_PROVIDER builtin BUILTIN_LOCALE %L', datlocale)
 		ELSE ' LOCALE_PROVIDER libc' END`
 	case major == 16:
 		base += ` OPERATOR(pg_catalog.||) CASE datlocprovider
-		WHEN 'i' THEN pg_catalog.format(' LOCALE_PROVIDER icu ICU_LOCALE %L', daticulocale) OPERATOR(pg_catalog.||) coalesce(pg_catalog.format(' ICU_RULES %L', daticurules), '')
+		WHEN 'i' THEN pg_catalog.format(' LOCALE_PROVIDER icu ICU_LOCALE %L', daticulocale) OPERATOR(pg_catalog.||) CASE WHEN daticurules IS NOT NULL THEN pg_catalog.format(' ICU_RULES %L', daticurules) ELSE '' END
 		ELSE ' LOCALE_PROVIDER libc' END`
 	case major == 15:
 		base += ` OPERATOR(pg_catalog.||) CASE datlocprovider
@@ -122,8 +113,7 @@ type declaredError struct {
 func (e *declaredError) Error() string { return "schema: a declared statement failed" }
 func (e *declaredError) Unwrap() error { return e.err }
 
-// references builds the reference schema of each version that has none yet. It ends
-// the run and returns false when one cannot be built.
+// references builds each missing reference, ending the run and returning false when one cannot be built.
 func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 	for _, v := range versions {
 		if v.ref != nil {
@@ -164,9 +154,7 @@ func (r *runner) references(ctx context.Context, versions []*declVersion) bool {
 	return true
 }
 
-// buildReference replays version v's declared schema on a new scratch database of the
-// same server, statement by statement under the pinned settings, reads its catalog and
-// drops the database again on every path.
+// buildReference replays v's declared schema on a new scratch database, which it drops on every path.
 func (r *runner) buildReference(ctx context.Context, v *declVersion) (*catalog, error) {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
