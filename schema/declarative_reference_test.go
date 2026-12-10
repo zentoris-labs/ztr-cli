@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	neturl "net/url"
 	"slices"
 	"strings"
@@ -477,5 +478,30 @@ func TestDeclarativeStepThatCannotRollBackNeedsItsParentsReference(t *testing.T)
 	wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 1"})
 	if d.exists("public.audit") {
 		t.Fatal("the step started")
+	}
+}
+
+func TestDeclarativeMajorUpgradeRebuildsTheRecordedVersionsReference(t *testing.T) {
+	f := fixture(t)
+	d := newTestDB(t)
+	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+	// As if recorded before the server's major was upgraded, and the database not at the target.
+	d.exec(`UPDATE zentoris.schema_catalog SET server_major = 13`)
+	r := d.declare(f.input("v2"))
+	wantVerdict(t, r, VerdictApplied)
+	wantEqual(t, "lineage", *r.res.Lineage, LineageResult{Live: ptr(f.h["v1"]), Match: LineageAncestor, Version: "v1"})
+	wantEqual(t, "steps", stepNames(r.res.Steps), []string{"v2"})
+	if !strings.Contains(r.log, "version v1's, was read on PostgreSQL 13") {
+		t.Fatalf("log:\n%s", r.log)
+	}
+	wantEqual(t, "recorded", d.strings(`SELECT version || ' ' || server_major FROM zentoris.schema_catalog`), []string{fmt.Sprintf("v2 %d", f.h["v2"].ServerMajor)})
+
+	// A database that is not at the recorded version's schema on the new major is refused with the difference.
+	d.exec(`UPDATE zentoris.schema_catalog SET server_major = 13`)
+	d.exec(`CREATE TABLE public.extra (id int)`)
+	r = d.declare(f.input("v3"))
+	wantVerdict(t, r, VerdictRefused)
+	if !strings.Contains(r.err.Error(), "does not have the hash of that version's reference schema") || r.res.Drift == nil || r.res.Drift.Baseline != "v2" {
+		t.Fatalf("error %v, drift %+v", r.err, r.res.Drift)
 	}
 }

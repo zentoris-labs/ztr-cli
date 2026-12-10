@@ -50,7 +50,9 @@ target's hash before it applies anything, to adopt a database whose ledger is em
    (and versions sharing its declared hash), checks each step's parent against the
    recorded hash, and shows drift against the recorded rows. With no record, the database
    is compared with the target's reference only. A record read on another PostgreSQL major
-   is treated as no record.
+   (the server was upgraded) cannot be compared with a hash read now: the run builds the
+   recorded version's reference on this server, records the database again at that
+   version when it has the reference's hash, and refuses with the difference otherwise.
 
 6. **A declared schema holds object DDL only.** The replay runs before any step is
    approved, as the run's role, on the database's server, so the run does not trust the

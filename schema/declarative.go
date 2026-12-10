@@ -32,7 +32,8 @@ type DeclarativeVersion struct {
 	// scratch database to build the version's reference schema, which a step must
 	// produce. It is required for the target, for every version whose step the run
 	// applies and for the parent of such a step that cannot run in one transaction, and is
-	// otherwise optional; nil means not sent (CodeDeclaredMissing names a missing one). It is checked like a txmode
+	// otherwise optional, but for the recorded version after the server's major changed;
+	// nil means not sent (CodeDeclaredMissing names a missing one). It is checked like a txmode
 	// none migration file, so its statements' SQL joined may not exceed MaxFileBytes, and it
 	// may hold only CREATE, ALTER, COMMENT, GRANT and REVOKE of objects in the owned
 	// namespaces (an unqualified name is in public), with every materialized view WITH NO
@@ -232,8 +233,11 @@ type parsedStep struct {
 //   - It is a version of another line: refused, naming where the lines fork.
 //   - The lineage does not list it: refused.
 //
-// A database holding objects whose ledger records no schema (or one read on another
-// PostgreSQL major) is compared with the target's reference schema: when L is its hash
+// A schema the ledger recorded on another PostgreSQL major (the server was upgraded) is
+// compared with the recorded version's reference schema, built on this server: with its
+// hash the database is recorded again at that version and the run goes on, anything else
+// is refused with the difference. A database holding objects whose ledger records no
+// schema is compared with the target's reference schema: when L is its hash
 // the target is recorded (an adoption, when the ledger is empty); anything else is
 // refused, with the difference from the reference. An empty database runs the create
 // script; empty means the owned namespaces hold no relation, routine or type (an
@@ -633,10 +637,30 @@ func (r *runner) declarativeSession(ctx context.Context) {
 	live := pl.live.hash()
 	lin := &LineageResult{Live: &live}
 	r.res.Lineage = lin
-	if pl.base != nil && pl.base.hash.ServerMajor != live.ServerMajor {
-		r.logf("the schema the ledger recorded was read on PostgreSQL %d and the database runs PostgreSQL %d; it is ignored",
-			pl.base.hash.ServerMajor, live.ServerMajor)
+	rerecord := false
+	if stale := pl.base; stale != nil && stale.hash.ServerMajor != live.ServerMajor {
 		pl.base = nil
+		v := d.byRef[stale.version]
+		if v == nil || pl.running != nil {
+			r.logf("the schema the ledger recorded was read on PostgreSQL %d and the database runs PostgreSQL %d; it is ignored",
+				stale.hash.ServerMajor, live.ServerMajor)
+		} else {
+			// A hash compares only within one major: the recorded version's reference is rebuilt on this one.
+			r.logf("the schema the ledger recorded, version %s's, was read on PostgreSQL %d and the database runs PostgreSQL %d; its reference schema is built again",
+				v.Ref, stale.hash.ServerMajor, live.ServerMajor)
+			if !r.references(ctx, []*declVersion{v}) {
+				return
+			}
+			if v.ref.hash() != live {
+				lin.Match = LineageNone
+				r.res.Drift = driftResult(v.Ref, v.ref, pl.live)
+				r.refuse(RunError{Message: fmt.Sprintf("the ledger recorded version %s on PostgreSQL %d, and on PostgreSQL %d the database does not have the hash of that version's reference schema (see drift: how the database differs from it); bring the owned namespaces to version %s's schema",
+					v.Ref, stale.hash.ServerMajor, live.ServerMajor, v.Ref)})
+				return
+			}
+			pl.base = &baselineRecord{version: v.Ref, hash: live, cat: pl.live}
+			rerecord = true
+		}
 	}
 	for _, row := range pl.led.rows {
 		r.expect[row.name] = true
@@ -791,7 +815,7 @@ func (r *runner) declarativeSession(ctx context.Context) {
 		}
 	}
 
-	if !pl.led.exists || !pl.baseTable || adopt != nil || pl.empty {
+	if !pl.led.exists || !pl.baseTable || adopt != nil || pl.empty || rerecord {
 		var adoptRow *ledgerRow
 		if adopt != nil && len(pl.led.rows) == 0 {
 			adoptRow = &ledgerRow{name: ledgerName(kindDeclarativeAdopted, adopt.Ref, r.in.RunID), checksum: live.Digest, kind: kindDeclarativeAdopted}
@@ -803,6 +827,8 @@ func (r *runner) declarativeSession(ctx context.Context) {
 			base, baseRef = pl.live, adopt.Ref
 		case pl.empty:
 			base = pl.live // the empty database, which a create script that stops is compared with
+		case rerecord:
+			base, baseRef = pl.live, pl.base.version
 		}
 		if err := r.retry(ctx, "", true, func() (int, error) {
 			return 0, r.initDeclarativeLedger(ctx, pl.led.exists, pl.baseTable, pl.empty, adoptRow, baseRef, base)
