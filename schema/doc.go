@@ -9,9 +9,10 @@
 // Database access goes through database/sql with the pgx driver
 // (github.com/jackc/pgx/v5/stdlib), so callers hold a plain *sql.DB. Open opens and checks
 // a connection, Apply applies a versioned file set to it, ApplyDeclarative brings it to a
-// version of a declarative schema by stored steps, and HashCatalog computes the canonical
-// catalog hash of its namespaces; everything else in this package is pure and touches
-// neither a database nor the network.
+// version of a declarative schema by stored steps, each verified against a reference
+// schema built on a scratch database of the same server, and HashCatalog computes the
+// canonical catalog hash of its namespaces; everything else in this package is pure and
+// touches neither a database nor the network.
 //
 // # Migration files
 //
@@ -177,15 +178,80 @@
 // # Declarative schemas
 //
 // ApplyDeclarative brings a database to a version of a declarative schema by running the
-// steps stored when its versions were published, deciding from the database's catalog
-// hash where in the version lineage it is. It shares Apply's ledger, lock, sessions,
-// retries, approval rule and error filtering; see ApplyDeclarative. The Result adds
-// "lineage" (where the database was found) and, for drift, "drift":
+// steps stored when its versions were published, deciding from the schema the database's
+// ledger recorded where in the version lineage it is, and verifying every step against
+// the version's reference schema: its declared schema replayed on a scratch database of
+// the same server. It shares Apply's ledger, lock, sessions, retries, approval rule and
+// error filtering; see ApplyDeclarative. Its input (DeclarativeInput) as JSON, with one
+// entry per version:
+//
+//	{
+//	  "target": "<ref>",
+//	  "namespaces": ["public"],
+//	  "versions": [
+//	    {"ref": "<ref>", "parent": "<ref>",
+//	     "declaredHash": {"algorithm": "<id>", "digest": "<digest>"},
+//	     "declared": ["CREATE TABLE ...", "CREATE INDEX ..."],
+//	     "step": [{"sql": "ALTER TABLE ...", "timeoutMs": 0, "lockTimeoutMs": 0}]}
+//	  ],
+//	  "createScript": [{"sql": "CREATE TABLE ..."}],
+//	  "approval": "all | additive-only | none",
+//	  "approved": ["<ref>"],
+//	  "runId": "<id>"
+//	}
+//
+// A version is identified by its declared hash, which the run compares but never
+// computes, and carries no catalog hash: the catalog hash of a version is a fact of each
+// database, which the run records there and reports. "declared" is required for the
+// target, for every version whose step the run applies and for the parent of such a step
+// that cannot run in one transaction; sending it for the version "recorded" last reported
+// for the database and every version after it, up to the target, always suffices. Its
+// statements replay before any approval, so they may only be CREATE, ALTER, COMMENT,
+// GRANT and REVOKE of objects in the owned namespaces, an unqualified name being in
+// public, and a materialized view replays WITH NO DATA (appended, or replacing WITH
+// DATA), since whether it is populated is not in the hash; a role, database, tablespace,
+// setting, data or a query refuses the input before the run connects. CREATE EXTENSION
+// may create only btree_gin, btree_gist, citext, cube, dict_int, fuzzystrmatch, hstore,
+// intarray, isn, lo, ltree, pg_trgm, pgcrypto, plpgsql, seg, tablefunc, tsm_system_rows,
+// tsm_system_time, unaccent and uuid-ossp, the extensions PostgreSQL ships marked trusted
+// but tcn, and vector, which is not marked trusted, so only a role allowed to create it
+// (a superuser, or a managed service's admin role) can replay it. The server runs a
+// declared function while it creates a generated column, an index expression or
+// predicate, a partition key or bound, a column ADD COLUMN adds with a default (its own
+// or its domain's), an added CHECK constraint or ALTER COLUMN ... TYPE ... USING (not for
+// a CHECK or default in CREATE TABLE, SET DEFAULT, a domain, a view or a materialized
+// view WITH NO DATA). So the statements replay in one transaction that is rolled back
+// after the reference is read, the run's lock_timeout and a statement_timeout of a minute
+// set again before each, and after each the pinned settings, both limits and role
+// checked: a role, another database's settings or a grant such a function makes is
+// undone. CREATE INDEX CONCURRENTLY replays as CREATE INDEX, another statement that
+// cannot run in a transaction refuses the input, and an enum label a statement adds
+// cannot be used by a later one. What is left is availability: such a function can cancel
+// or terminate the sessions of the roles whose privileges the run's role has (the
+// database owner's) before any approval, as an additive step applied without approval
+// can; under a superuser, or a member of a superuser role it can SET ROLE to, it can also
+// reach the server's files and programs, and such a run logs a warning saying so. The
+// Result adds "lineage" (where the database was found), "recorded" (each version whose
+// catalog hash the run found or recorded on the database), for drift "drift", and for a
+// schema that does not match a reference schema "mismatch" (the same shape as "drift",
+// its baseline the reference's version):
 //
 //	"lineage": {"live": {"algorithm": 1, "serverMajor": 17, "digest": "sha256:<hex>"},
 //	            "match": "target | ancestor | descendant | diverged | none | empty | resuming",
 //	            "version": "<ref>", "forkPoint": "<ref>"},
+//	"recorded": [{"version": "<ref>",
+//	              "catalogHash": {"algorithm": 1, "serverMajor": 17, "digest": "sha256:<hex>"}}],
 //	"drift": {"baseline": "<ref>", "step": "<ref>", "statementsDone": 1,
 //	          "changes": [{"change": "added", "category": "table", "object": "public.extra"}],
 //	          "omitted": 0}
+//
+// An error a caller may act on carries a "code": "step-mismatch" (CodeStepMismatch),
+// "no-createdb" (CodeNoCreateDB), "declared-failed" (CodeDeclaredFailed) or
+// "declared-missing" (CodeDeclaredMissing, whose "file" names the version to send
+// "declared" for), "not-owner-member" (CodeNotOwnerMember), "scratch-no-connect"
+// (CodeScratchNoConnect), "scratch-rejected" (CodeScratchRejected) or "setup-mismatch"
+// (CodeSetupMismatch), each with the verdict refused, besides "other-server"
+// (CodeOtherServer). A declared statement that waits longer than the run's lock_timeout
+// on the scratch database fails the run without a code; running again may succeed. One
+// that runs longer than its minute is refused with "declared-failed".
 package schema

@@ -79,12 +79,15 @@ func fixture(t *testing.T) declFixture {
 
 func (f declFixture) versions() []DeclarativeVersion {
 	return []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
-		{Ref: "v2", Parent: "v1", Hash: f.h["v2"], Step: stmts(declV2)},
-		{Ref: "v3", Parent: "v2", Hash: f.h["v3"], Step: stmts(declV3)},
-		{Ref: "v2b", Parent: "v1", Hash: f.h["v2b"], Step: stmts(declV2b)},
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: createScript(declV1), Step: stmts(declV1)},
+		{Ref: "v2", Parent: "v1", DeclaredHash: declared("v2"), Declared: createScript(declV1, declV2), Step: stmts(declV2)},
+		{Ref: "v3", Parent: "v2", DeclaredHash: declared("v3"), Declared: createScript(declV1, declV2, declV3), Step: stmts(declV3)},
+		{Ref: "v2b", Parent: "v1", DeclaredHash: declared("v2b"), Declared: createScript(declV1, declV2b), Step: stmts(declV2b)},
 	}
 }
+
+// declared is a test declared hash, distinct per name.
+func declared(name string) DeclaredHash { return DeclaredHash{Algorithm: "test-1", Digest: name} }
 
 func (f declFixture) input(target string) DeclarativeInput {
 	creates := map[string][]string{
@@ -259,46 +262,61 @@ func TestDeclarativeDifferenceIsBounded(t *testing.T) {
 	}
 }
 
-func TestDeclarativeAdoptsByHash(t *testing.T) {
+func TestDeclarativeAdoptsTheTargetByItsReference(t *testing.T) {
 	f := fixture(t)
 	d := newTestDB(t)
 	for _, s := range createScript(declV1, declV2) {
 		d.exec(s)
 	}
-	r := d.declare(f.input("v3"))
-	wantVerdict(t, r, VerdictApplied)
+	r := d.declare(f.input("v2"))
+	wantVerdict(t, r, VerdictUpToDate)
 	wantEqual(t, "adopted", *r.res.Adopted, AdoptionResult{Tool: "hash", Version: "v2", Files: 1})
-	wantEqual(t, "steps", stepNames(r.res.Steps), []string{"v3"})
-	wantEqual(t, "ledger", d.ledgerRows(), []string{"adopt:v2 declarative-adopted applied 0", "step:v3 declarative-step applied 2"})
-	d.wantHash(t, f.h["v3"])
+	wantEqual(t, "lineage", *r.res.Lineage, LineageResult{Live: ptr(f.h["v2"]), Match: LineageTarget, Version: "v2"})
+	wantEqual(t, "recorded", r.res.Recorded, []RecordedVersion{{Version: "v2", CatalogHash: f.h["v2"]}})
+	wantEqual(t, "ledger", d.ledgerRows(), []string{"adopt:v2 declarative-adopted applied 0"})
+	wantEqual(t, "recorded version", d.strings(`SELECT version || ' ' || digest FROM zentoris.schema_catalog`), []string{"v2 " + f.h["v2"].Digest})
 
-	// A database matching no version cannot be adopted.
-	e := newTestDB(t)
-	e.exec("CREATE TABLE public.other (id int)")
-	r = e.declare(f.input("v3"))
+	// From the recorded version on, the run walks the line.
+	r = d.declare(f.input("v3"))
+	wantVerdict(t, r, VerdictApplied)
+	wantEqual(t, "steps", stepNames(r.res.Steps), []string{"v3"})
+	d.wantHash(t, f.h["v3"])
+}
+
+func TestDeclarativeAdoptsOnlyAtTheTarget(t *testing.T) {
+	f := fixture(t)
+	// An ancestor's schema is not the target's: with no record, the run cannot tell it.
+	d := newTestDB(t)
+	for _, s := range createScript(declV1, declV2) {
+		d.exec(s)
+	}
+	r := d.declare(f.input("v3"))
 	wantVerdict(t, r, VerdictRefused)
-	if r.res.Drift != nil || !strings.Contains(r.err.Error(), "cannot be adopted") {
+	wantEqual(t, "lineage", *r.res.Lineage, LineageResult{Live: ptr(f.h["v2"]), Match: LineageNone})
+	if r.res.Drift == nil || !strings.Contains(r.err.Error(), "cannot be adopted") || !strings.Contains(r.err.Error(), "differs from the target's schema") {
 		t.Fatalf("drift %+v, error %v", r.res.Drift, r.err)
 	}
-	if e.exists("zentoris.schema_migrations") {
-		t.Fatal("a refused adoption created the ledger")
+	wantEqual(t, "difference from the target", *r.res.Drift, DriftResult{Baseline: "v3", Changes: []DriftChange{
+		{Change: "removed", Category: "acl", Object: "function public.item_count()"},
+		{Change: "removed", Category: "acl", Object: "relation public.items"},
+		{Change: "removed", Category: "column", Object: "public.items id"},
+		{Change: "removed", Category: "column", Object: "public.items order_id"},
+		{Change: "removed", Category: "constraint", Object: "public.items items_order_id_fkey"},
+		{Change: "removed", Category: "constraint", Object: "public.items items_pkey"},
+		{Change: "removed", Category: "function", Object: "public.item_count()"},
+		{Change: "removed", Category: "index", Object: "public.items_pkey"},
+		{Change: "removed", Category: "table", Object: "public.items"},
+	}})
+	if d.exists("zentoris.schema_migrations") || d.exists("public.items") {
+		t.Fatal("a refused adoption changed the database")
 	}
 
-	// With the target's rows in the input, the refusal shows the difference from them.
-	scratch := newTestDB(t)
-	scratch.exec("SET check_function_bodies = off")
-	for _, s := range createScript(declV1) {
-		scratch.exec(s)
-	}
-	h, rows, err := ReadCatalog(context.Background(), scratch.db, nil)
-	if err != nil || h != f.h["v1"] {
-		t.Fatalf("ReadCatalog = %+v, %v; want v1's hash", h, err)
-	}
-	in := f.input("v1")
-	in.TargetCatalog = rows
-	r = e.declare(in)
+	// Nor is a schema of no version.
+	e := newTestDB(t)
+	e.exec("CREATE TABLE public.other (id int)")
+	r = e.declare(f.input("v1"))
 	wantVerdict(t, r, VerdictRefused)
-	if r.res.Drift == nil || !strings.Contains(r.err.Error(), "differs from the target's schema") {
+	if r.res.Drift == nil || !strings.Contains(r.err.Error(), "cannot be adopted") {
 		t.Fatalf("drift %+v, error %v", r.res.Drift, r.err)
 	}
 	wantEqual(t, "difference from the target", *r.res.Drift, DriftResult{Baseline: "v1", Changes: []DriftChange{
@@ -427,20 +445,16 @@ func TestDeclarativeGlobalDefaultPrivilegeRefused(t *testing.T) {
 	d.wantHash(t, f.h["v1"])
 }
 
-func TestDeclarativeLatestAncestorWinsOnARepeatedHash(t *testing.T) {
+func TestDeclarativeLatestAncestorWinsOnARepeatedDeclaredHash(t *testing.T) {
 	f := fixture(t)
 	revert := []string{"DROP INDEX public.orders_total", "DROP TABLE public.audit", "ALTER TABLE public.orders DROP COLUMN total"}
 	v4 := []string{"CREATE TABLE public.notes (id int)"}
-	scratch := newTestDB(t)
-	for _, s := range createScript(declV1, v4) {
-		scratch.exec(s)
-	}
-	hv4 := mustHash(t, scratch.db, nil)
+	hv4 := mustScratchHash(t, declV1, v4)
 	versions := []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
-		{Ref: "v2", Parent: "v1", Hash: f.h["v2"], Step: stmts(declV2)},
-		{Ref: "v3r", Parent: "v2", Hash: f.h["v1"], Step: stmts(revert)},
-		{Ref: "v4", Parent: "v3r", Hash: hv4, Step: stmts(v4)},
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: declV1, Step: stmts(declV1)},
+		{Ref: "v2", Parent: "v1", DeclaredHash: declared("v2"), Step: stmts(declV2)},
+		{Ref: "v3r", Parent: "v2", DeclaredHash: declared("v1"), Step: stmts(revert)},
+		{Ref: "v4", Parent: "v3r", DeclaredHash: declared("v4"), Declared: createScript(declV1, v4), Step: stmts(v4)},
 	}
 	d := newTestDB(t)
 	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
@@ -457,14 +471,14 @@ func TestDeclarativeStepMissingItsHashLeavesNothing(t *testing.T) {
 	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
 	in := f.input("v3")
 	in.Versions = []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
-		{Ref: "v3", Parent: "v1", Hash: f.h["v3"], Step: stmts([]string{"CREATE TABLE public.audit (id bigint)"})},
+		{Ref: "v1", DeclaredHash: declared("v1"), Step: stmts(declV1)},
+		{Ref: "v3", Parent: "v1", DeclaredHash: declared("v3"), Declared: createScript(declV1, declV2, declV3), Step: stmts([]string{"CREATE TABLE public.audit (id bigint)"})},
 	}
 	for range 2 { // every run refuses the same way
 		r := d.declare(in)
 		wantVerdict(t, r, VerdictRefused)
 		msg := r.res.Errors[0].Message
-		if r.res.Errors[0].File != "v3" || !strings.Contains(msg, "step v3 does not produce version v3's schema") ||
+		if r.res.Errors[0].File != "v3" || r.res.Errors[0].Code != CodeStepMismatch || !strings.Contains(msg, "step v3 does not produce version v3's schema") ||
 			!strings.Contains(msg, "rolled back") || strings.Contains(msg, "see drift") || strings.Contains(msg, "@") {
 			t.Fatalf("error = %+v", r.res.Errors[0])
 		}
@@ -484,11 +498,7 @@ func TestDeclarativeNeedsApproval(t *testing.T) {
 	d := newTestDB(t)
 	wantVerdict(t, d.declare(f.input("v2")), VerdictApplied)
 	drop := []string{"DROP TABLE public.audit"}
-	scratch := newTestDB(t)
-	for _, s := range createScript(declV1, declV2, drop) {
-		scratch.exec(s)
-	}
-	versions := append(f.versions()[:2], DeclarativeVersion{Ref: "v3d", Parent: "v2", Hash: mustHash(t, scratch.db, nil), Step: stmts(drop)})
+	versions := append(f.versions()[:2], DeclarativeVersion{Ref: "v3d", Parent: "v2", DeclaredHash: declared("v3d"), Declared: createScript(declV1, declV2[:2]), Step: stmts(drop)})
 	in := DeclarativeInput{Target: "v3d", Versions: versions, Approval: ApproveAdditiveOnly}
 	r := d.declare(in)
 	wantVerdict(t, r, VerdictNeedsApproval)
@@ -534,25 +544,24 @@ func TestDeclarativeRunsOnOneConnection(t *testing.T) {
 	d.wantHash(t, f.h["v3"])
 }
 
-func TestDeclarativeOtherMajorRefused(t *testing.T) {
+func TestDeclarativeRecordOfAnotherMajorIsNoRecord(t *testing.T) {
 	f := fixture(t)
 	d := newTestDB(t)
-	in := f.input("v1")
-	for i := range in.Versions {
-		in.Versions[i].Hash.ServerMajor = 13
+	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
+	// As if recorded before the server's major was upgraded: hashes compare only within one.
+	d.exec(`UPDATE zentoris.schema_catalog SET server_major = 13`)
+	r := d.declare(f.input("v1"))
+	wantVerdict(t, r, VerdictUpToDate)
+	wantEqual(t, "lineage", *r.res.Lineage, LineageResult{Live: ptr(f.h["v1"]), Match: LineageTarget, Version: "v1"})
+	if r.res.Adopted != nil || !strings.Contains(r.log, "was read on PostgreSQL 13") || !strings.Contains(r.log, "built the reference schema of v1") {
+		t.Fatalf("adopted %+v, log:\n%s", r.res.Adopted, r.log)
 	}
-	r := d.declare(in)
-	wantVerdict(t, r, VerdictRefused)
-	if !strings.Contains(r.err.Error(), "hashes compare only within one major") {
-		t.Fatalf("error = %v", r.err)
-	}
+	wantEqual(t, "recorded again", d.strings(`SELECT version || ' ' || server_major FROM zentoris.schema_catalog`), []string{fmt.Sprintf("v1 %d", f.h["v1"].ServerMajor)})
+	wantEqual(t, "ledger", d.ledgerRows(), []string{"create:v1 declarative-create applied 1"})
 }
 
 func TestDeclarativeInputRefusals(t *testing.T) {
-	f := declFixture{h: map[string]CatalogHash{}}
-	for i, ref := range []string{"v1", "v2", "v3", "v2b"} {
-		f.h[ref] = CatalogHash{Algorithm: CatalogHashAlgorithm, ServerMajor: 17, Digest: "sha256:" + strings.Repeat(string(rune('a'+i)), 64)}
-	}
+	var f declFixture
 	good := func() DeclarativeInput { in := f.input("v3"); in.Approval = ApproveAll; return in }
 	cases := []struct {
 		name string
@@ -562,12 +571,27 @@ func TestDeclarativeInputRefusals(t *testing.T) {
 		{"unknown target", func(in *DeclarativeInput) { in.Target = "v9" }, "the target must be a version"},
 		{"bad ref", func(in *DeclarativeInput) { in.Versions[3].Ref = "bad ref" }, "refs are not valid"},
 		{"duplicate ref", func(in *DeclarativeInput) { in.Versions[3].Ref = "v2" }, "lists version v2 twice"},
-		{"bad digest", func(in *DeclarativeInput) { in.Versions[0].Hash.Digest = "sha256:xyz" }, "hashes are not"},
+		{"bad declared digest", func(in *DeclarativeInput) { in.Versions[0].DeclaredHash.Digest = "a b" }, "1 declared hashes are not valid"},
+		{"no declared algorithm", func(in *DeclarativeInput) { in.Versions[1].DeclaredHash.Algorithm = "" }, "1 declared hashes are not valid"},
+		{"no target declared", func(in *DeclarativeInput) { in.Versions[2].Declared = nil }, "the target's declared schema is missing"},
+		{"two declared statements in one entry", func(in *DeclarativeInput) { in.Versions[3].Declared = []string{"SELECT 1; SELECT 2"} }, "declared:v2b: the declared schema is refused: statement 1 must hold exactly one"},
+		{"declared session setting", func(in *DeclarativeInput) {
+			in.Versions[2].Declared = append(in.Versions[2].Declared, "SET search_path = other")
+		}, "declared:v3: the declared schema is refused: statement 7: SET changes the session"},
+		{"declared transaction control", func(in *DeclarativeInput) { in.Versions[1].Declared = []string{"BEGIN"} }, "declared:v2: the declared schema is refused"},
+		{"declared size", func(in *DeclarativeInput) {
+			in.Versions[0].Declared = []string{"SELECT '" + strings.Repeat("x", MaxFileBytes) + "'"}
+		}, "declared:v1: the declared schema is refused: the file is"},
+		{"declared total size", func(in *DeclarativeInput) {
+			for i := range in.Versions {
+				in.Versions[i].Declared = []string{"SELECT '" + strings.Repeat("x", MaxFileBytes-20) + "'"}
+			}
+			in.Versions[0].Declared = append(in.Versions[0].Declared, in.Versions[0].Declared[0])
+		}, "the lineage's declared schemas total"},
 		{"cycle", func(in *DeclarativeInput) { in.Versions[0].Parent = "v3" }, "form a cycle"},
 		{"two statements in one entry", func(in *DeclarativeInput) { in.Versions[2].Step = stmts([]string{"SELECT 1; SELECT 2"}) }, "statement 1 must hold exactly one"},
 		{"transaction control", func(in *DeclarativeInput) { in.Versions[2].Step = stmts([]string{"COMMIT"}) }, "the step is refused"},
 		{"create script", func(in *DeclarativeInput) { in.CreateScript = stmts([]string{""}) }, "the create script is refused"},
-		{"algorithm", func(in *DeclarativeInput) { in.Versions[2].Hash.Algorithm = 99 }, "catalog hash algorithm 99"},
 		{"namespace", func(in *DeclarativeInput) { in.Namespaces = []string{"zentoris"} }, "can never be owned"},
 		{"approval", func(in *DeclarativeInput) { in.Approval = "some" }, "approval rule"},
 		{"off-line step size", func(in *DeclarativeInput) { in.Versions[3].Step = stmts([]string{strings.Repeat("-", MaxFileBytes)}) }, "the step is 2097155 bytes"},
@@ -577,9 +601,6 @@ func TestDeclarativeInputRefusals(t *testing.T) {
 			}
 			in.CreateScript = in.Versions[0].Step
 		}, "the lineage's steps and create script total"},
-		{"target rows", func(in *DeclarativeInput) {
-			in.TargetCatalog = StoredCatalog{"table": {{ptr("public.t")}}}
-		}, "do not hash to the target's hash"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -679,12 +700,12 @@ func TestDeclarativeStatementwiseStepIsCheckedBeforeItIsRecorded(t *testing.T) {
 	d.wantHash(t, f.h["v2"])
 }
 
-func TestDeclarativeWrongStoredHashRefusesUntilTheSchemaGoesBack(t *testing.T) {
+func TestDeclarativeWrongStoredStepRefusesUntilTheSchemaGoesBack(t *testing.T) {
 	f := fixture(t)
 	d := newTestDB(t)
 	wantVerdict(t, d.declare(f.input("v1")), VerdictApplied)
 	in := f.input("v2")
-	in.Versions[1].Hash = f.h["v2b"] // the stored step does not produce this hash
+	in.Versions[1].Declared = createScript(declV1, declV2b) // the stored step does not produce this schema
 	first := d.declare(in)
 	wantVerdict(t, first, VerdictRefused)
 	if !strings.Contains(first.err.Error(), "partly applied at statement 3 of 3") || first.res.Drift == nil {
@@ -759,8 +780,8 @@ func TestDeclarativeResumeRunsEachStatementOnce(t *testing.T) {
 		"INSERT INTO public.orders VALUES (2, 'b')",
 	}
 	in := DeclarativeInput{Target: "v2n", Versions: []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
-		{Ref: "v2n", Parent: "v1", Hash: mustScratchHash(t, declV1, step[1:2]), Step: stmts(step)},
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: createScript(declV1), Step: stmts(declV1)},
+		{Ref: "v2n", Parent: "v1", DeclaredHash: declared("v2n"), Declared: createScript(declV1, step[1:2]), Step: stmts(step)},
 	}}
 	for _, crashAfter := range []int{1, 2} {
 		t.Run(fmt.Sprint(crashAfter), func(t *testing.T) {
@@ -786,8 +807,8 @@ func TestDeclarativeParentIsCheckedBeforeTheFirstStep(t *testing.T) {
 	f := fixture(t)
 	// v2's step runs statement by statement; v3x's, straight after v1, in one transaction.
 	v3x := DeclarativeInput{Target: "v3x", Versions: []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
-		{Ref: "v3x", Parent: "v1", Hash: mustScratchHash(t, declV1, declV3), Step: stmts(declV3)},
+		{Ref: "v1", DeclaredHash: declared("v1"), Step: stmts(declV1)},
+		{Ref: "v3x", Parent: "v1", DeclaredHash: declared("v3x"), Declared: createScript(declV1, declV3), Step: stmts(declV3)},
 	}}
 	for _, in := range []DeclarativeInput{f.input("v2"), v3x} {
 		t.Run(in.Target, func(t *testing.T) {
@@ -877,8 +898,8 @@ func TestDeclarativeEmptyLedgerAheadOfTargetRefused(t *testing.T) {
 	}
 	r := d.declare(f.input("v1"))
 	wantVerdict(t, r, VerdictRefused)
-	wantEqual(t, "lineage", *r.res.Lineage, LineageResult{Live: ptr(f.h["v2"]), Match: LineageDescendant, Version: "v2"})
-	if !strings.Contains(r.err.Error(), "the ledger is empty") || len(r.res.Notes) != 0 {
+	wantEqual(t, "lineage", *r.res.Lineage, LineageResult{Live: ptr(f.h["v2"]), Match: LineageNone})
+	if !strings.Contains(r.err.Error(), "cannot be adopted") || len(r.res.Notes) != 0 {
 		t.Fatalf("error %v, notes %+v", r.err, r.res.Notes)
 	}
 	if d.exists("zentoris.schema_migrations") {

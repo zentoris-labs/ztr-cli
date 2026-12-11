@@ -23,8 +23,8 @@ var (
 func viewLineage(t *testing.T) DeclarativeInput {
 	t.Helper()
 	return DeclarativeInput{Target: "v2", Versions: []DeclarativeVersion{
-		{Ref: "v1", Hash: mustScratchHash(t, viewV1), Step: stmts(viewV1)},
-		{Ref: "v2", Parent: "v1", Hash: mustScratchHash(t, viewV1, viewV2), Step: stmts(viewV2)},
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: viewV1, Step: stmts(viewV1)},
+		{Ref: "v2", Parent: "v1", DeclaredHash: declared("v2"), Declared: createScript(viewV1, viewV2), Step: stmts(viewV2)},
 	}}
 }
 

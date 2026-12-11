@@ -1,9 +1,12 @@
 package schema
 
 import (
+	"context"
 	"io"
 	"regexp"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ResultFormat is the version of the apply Result's JSON shape. It changes only when a
@@ -110,6 +113,12 @@ type applyHooks struct {
 	// afterCatalogRead runs after each read of a declarative run's live catalog that
 	// did not fail, before it is compared with the read before.
 	afterCatalogRead func()
+	// afterScratchCreate runs after a scratch database was created, before the run
+	// connects to it; connectScratch replaces how the run connects to it.
+	afterScratchCreate func(name string)
+	connectScratch     func(ctx context.Context, cfg *pgconn.Config) (*pgconn.PgConn, error)
+	// replayStatementTimeout replaces replayStatementTimeout.
+	replayStatementTimeout time.Duration
 }
 
 // defaultConcurrentLockTimeout bounds each lock wait of a concurrent index statement,
@@ -154,6 +163,16 @@ type Result struct {
 	// Drift is the difference between the database and a schema a declarative run
 	// knows (DriftResult.Baseline), when it refused the schema it found.
 	Drift *DriftResult `json:"drift,omitempty"`
+	// Mismatch is, when a declarative run refused a schema that does not have a
+	// reference schema's hash (CodeStepMismatch, CodeSetupMismatch), how the database
+	// differs from that reference (DriftResult.Baseline is its version): "added" rows only
+	// the database has, "removed" rows only the reference has.
+	Mismatch *DriftResult `json:"mismatch,omitempty"`
+	// Recorded lists, for a declarative run, the versions whose catalog hash the run
+	// found or recorded on this database, in the order it did: the version an adoption
+	// recorded, each step it applied and the version it found the database at when
+	// nothing was pending. The hash is the one HashCatalog computes for the database.
+	Recorded []RecordedVersion `json:"recorded,omitempty"`
 	// Steps are the steps this run applied, in order.
 	Steps []StepResult `json:"steps"`
 	// Pending are the pending steps this run did not apply (all of them for
@@ -179,6 +198,13 @@ type AdoptionResult struct {
 	Baseline string `json:"baseline,omitempty"`
 	// Files counts the files recorded as applied.
 	Files int `json:"files"`
+}
+
+// RecordedVersion is a version of a declarative schema and the catalog hash it has on the
+// database a run applied it to.
+type RecordedVersion struct {
+	Version     string      `json:"version"`
+	CatalogHash CatalogHash `json:"catalogHash"`
 }
 
 // StepResult is one applied step.

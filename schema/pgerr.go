@@ -21,8 +21,44 @@ var ErrOtherServer = errors.New("schema: " + otherServerMessage)
 // RunError.Message carries it.
 const otherServerMessage = "a session of the run reached another server than the one holding the run's lock; name one server in the connection settings"
 
-// CodeOtherServer is RunError.Code for ErrOtherServer.
-const CodeOtherServer = "other-server"
+// RunError.Code values.
+const (
+	// CodeOtherServer is the code of ErrOtherServer.
+	CodeOtherServer = "other-server"
+	// CodeStepMismatch: a declarative step, or the create script, ran without producing
+	// the hash of its version's reference schema. The verdict is refused; a step that
+	// runs in one transaction was rolled back, any other stays partly applied.
+	CodeStepMismatch = "step-mismatch"
+	// CodeNoCreateDB: the run's role may not create the scratch database a declarative
+	// run builds a reference schema on (it lacks CREATEDB). The verdict is refused and
+	// nothing was applied.
+	CodeNoCreateDB = "no-createdb"
+	// CodeDeclaredFailed: a statement of a version's declared schema failed on the
+	// scratch database, so its reference schema could not be built. The error carries
+	// the statement and its SQLSTATE. The verdict is refused and nothing was applied.
+	CodeDeclaredFailed = "declared-failed"
+	// CodeDeclaredMissing: the input does not hold the declared schema of a version the
+	// run needs a reference schema of; File is "declared:" and the version. The verdict is
+	// refused and nothing was applied; run again with that version's declared schema.
+	CodeDeclaredMissing = "declared-missing"
+	// CodeNotOwnerMember: the run's role may not create a database owned by the
+	// database's owner, which the scratch database a reference schema is built on needs.
+	// The verdict is refused and nothing was applied.
+	CodeNotOwnerMember = "not-owner-member"
+	// CodeSetupMismatch: before a step that cannot run in one transaction, the reference
+	// schema of its parent, built on this server, does not have the database's hash: the
+	// server's setup, not the step, makes them differ. The verdict is refused and the step
+	// was not started; Result.Mismatch shows the rows that differ.
+	CodeSetupMismatch = "setup-mismatch"
+	// CodeScratchNoConnect: the run's role may not connect to the scratch database it
+	// created (CONNECT was revoked from PUBLIC on new databases). The verdict is refused
+	// and nothing was applied.
+	CodeScratchNoConnect = "scratch-no-connect"
+	// CodeScratchRejected: the server rejected the run's connection to the scratch
+	// database it created (pg_hba.conf or authentication). The verdict is refused and
+	// nothing was applied.
+	CodeScratchRejected = "scratch-rejected"
+)
 
 // RunError is one error of a migration run. It never carries text the database server
 // wrote: any server message, DETAIL, HINT, CONTEXT or WHERE can hold values read from

@@ -23,8 +23,8 @@ func probeSettings(k string) string {
 func timedLineage(t *testing.T, f declFixture, schema []string, step ...DeclarativeStatement) DeclarativeInput {
 	t.Helper()
 	return DeclarativeInput{Target: "v2", Versions: []DeclarativeVersion{
-		{Ref: "v1", Hash: f.h["v1"], Step: stmts(declV1)},
-		{Ref: "v2", Parent: "v1", Hash: mustScratchHash(t, declV1, schema), Step: step},
+		{Ref: "v1", DeclaredHash: declared("v1"), Declared: declV1, Step: stmts(declV1)},
+		{Ref: "v2", Parent: "v1", DeclaredHash: declared("v2"), Declared: createScript(declV1, schema), Step: step},
 	}}
 }
 
@@ -369,6 +369,17 @@ END$f$`)
 // hold. The returned channel is closed once it has committed.
 func (d *testDB) holdSnapshot(hold time.Duration) (ended <-chan struct{}) {
 	d.t.Helper()
+	release := d.openSnapshot()
+	done := make(chan struct{})
+	timer := time.AfterFunc(hold, func() { release(); close(done) })
+	d.t.Cleanup(func() { timer.Stop() })
+	return done
+}
+
+// openSnapshot opens a repeatable-read reader on the database, whose snapshot a
+// concurrent index build waits for, until release commits it.
+func (d *testDB) openSnapshot() (release func()) {
+	d.t.Helper()
 	reader, err := d.other.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		d.t.Fatal(err)
@@ -377,10 +388,7 @@ func (d *testDB) holdSnapshot(hold time.Duration) (ended <-chan struct{}) {
 	if _, err := reader.Exec(`SELECT count(*) FROM pg_class`); err != nil {
 		d.t.Fatal(err)
 	}
-	done := make(chan struct{})
-	timer := time.AfterFunc(hold, func() { _ = reader.Commit(); close(done) })
-	d.t.Cleanup(func() { timer.Stop() })
-	return done
+	return func() { _ = reader.Commit() }
 }
 
 // A concurrent index statement that carries its own short lock timeout - as every CREATE
@@ -394,19 +402,14 @@ func TestDeclarativeConcurrentBuildOutwaitsAnUnrelatedSnapshot(t *testing.T) {
 	index := "CREATE INDEX CONCURRENTLY orders_note ON public.orders (note)"
 	in := timedLineage(t, f, []string{index}, DeclarativeStatement{SQL: index, LockTimeoutMs: 200})
 	in.hooks = fastHooks() // the run's lock_timeout is 200ms, the statement's own too
+	// The reader ends only once the build has waited for it ten times the lock timeouts,
+	// however long the run took to get there.
 	hold := 10 * in.hooks.lockTimeout
-	ended := d.holdSnapshot(hold)
-	start := time.Now()
+	seen := d.releaseWhenWaiting("CREATE INDEX CONCURRENTLY", hold, d.openSnapshot())
 	r := d.declare(in)
-	took := time.Since(start)
 	wantVerdict(t, r, VerdictApplied)
-	select {
-	case <-ended:
-	default:
-		t.Fatalf("the run ended after %s, before the reader did", took)
-	}
-	if took < hold {
-		t.Fatalf("the run took %s; it cannot finish before the reader ends after %s", took, hold)
+	if !seen() {
+		t.Fatalf("the build was never seen waiting %s for the reader", hold)
 	}
 	wantEqual(t, "retries", r.res.Steps[0].Retries, 0)
 	if !strings.Contains(r.log, "statement 1 is still running after") || !strings.Contains(r.log, "up to 10m0s per wait") {
